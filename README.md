@@ -26,7 +26,7 @@ If no room scan is found: in solo the centre goes 1 m in front of you; in 2-play
 ## Three ways to test
 1. Solo + AI partner: one headset only.
 2. Headset creates a room; a second player opens the same URL in a computer browser, enters the room code and picks "Play on computer".
-3. Two headsets: one creates, one joins, both calibrate with A/X on the same two tape marks.
+3. 2 to 4 headsets: one creates the room, up to 3 others join with the same code. Each player gets a colour (cyan, pink, green, violet).
 
 Multiplayer is peer-to-peer via PeerJS using its free public signalling server (0.peerjs.com). No server of your own is needed.
 
