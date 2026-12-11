@@ -407,7 +407,7 @@ function stepBall(dt) {
   if (ball.state !== 'held' && !(ball.state === 'rest' && ball.restT < 0.8)) {
     for (const pl of Object.values(players)) {
       if (pl.id === 'BOT' && !botOn()) continue;
-      if (isGuestId(pl.id) && !(conns.get(pl.id) || {}).open) continue;
+      if (isGuestId(pl.id) && (!(conns.get(pl.id) || {}).open || !pl.posed || now - pl.seen > 3)) continue;
       for (let i = 0; i < pl.hands.length; i++) {
         const h = pl.hands[i];
         const r = pl.kind === 'bot' ? CFG.botCatchR : pl.kind === 'desk' ? CFG.deskCatchR : CFG.catchR;
@@ -683,14 +683,19 @@ function hostRoom() {
   peer = new Peer(PREFIX + code, PEER_OPTS);
   peer.on('open', () => { $('code').textContent = code; $('codeBox').style.display = 'block'; setStatus('Room ready. Waiting for a partner (you can start now)'); });
   peer.on('connection', c => {
-    const id = GUEST_IDS.find(g => !conns.has(g));
+    let id = GUEST_IDS.find(g => !conns.has(g));
+    if (!id) { // room looks full: free the slot of someone who has been silent (e.g. reconnecting)
+      const stale = [...conns.keys()].filter(g => !players[g] || now - (players[g].seen || 0) > 5).sort((x, y) => (players[x]?.seen || 0) - (players[y]?.seen || 0))[0];
+      if (stale) { dropGuest(stale, conns.get(stale)); id = stale; }
+    }
     if (!id) { c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); }); return; }
-    conns.set(id, c); mkPlayer(id, 'xr');
+    conns.set(id, c); mkPlayer(id, 'xr').seen = now;
     const count = () => `${conns.size + 1} players in room`;
     c.on('open', () => { c.send({ t: 'hi', id }); setStatus('Player joined! ' + count()); say('Player joined! ' + count(), 3); });
     c.on('data', m => onHostData(id, m));
     c.on('close', () => dropGuest(id, c));
   });
+  peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });
   peer.on('error', e => setStatus('Connection error: ' + e.type));
 }
 function dropGuest(id, c) {
@@ -701,21 +706,37 @@ function dropGuest(id, c) {
   const count = `${conns.size + 1} players in room`;
   say(conns.size ? 'A player left. ' + count : 'Partner left - AI partner is back', 3); setStatus(count);
 }
+let joinCode = '', rejoinTimer = 0;
 function joinRoom(code) {
+  joinCode = code;
   setStatus('Connecting...');
-  peer = new Peer(PEER_OPTS);
-  peer.on('open', () => {
-    conn = peer.connect(PREFIX + code.toUpperCase(), { reliable: true });
-    conn.on('open', () => setStatus('Connected, waiting for host...'));
-    conn.on('data', onGuestData);
-    conn.on('close', () => { if (!roomFull) { setStatus('Disconnected from host'); say('Disconnected from host', 5); } });
-  });
-  peer.on('error', e => setStatus(e.type === 'peer-unavailable' ? 'Room code not found' : 'Connection error: ' + e.type));
+  if (!peer || peer.destroyed) {
+    peer = new Peer(PEER_OPTS);
+    peer.on('open', connectToHost);
+    peer.on('disconnected', () => { try { peer.reconnect(); } catch (e) {} });
+    peer.on('error', e => {
+      if (e.type === 'peer-unavailable' && !players[myId]) return setStatus('Room code not found');
+      setStatus('Connection error: ' + e.type); scheduleRejoin();
+    });
+  } else connectToHost();
+}
+function connectToHost() {
+  const c = peer.connect(PREFIX + joinCode.toUpperCase(), { reliable: true });
+  conn = c;
+  c.on('open', () => setStatus('Connected, waiting for host...'));
+  c.on('data', onGuestData);
+  c.on('close', () => { if (conn !== c || roomFull) return; G.msg = 'Reconnecting...'; G.msgT = 999; setStatus('Reconnecting...'); scheduleRejoin(); });
+  c.on('error', () => scheduleRejoin());
+}
+function scheduleRejoin() {
+  if (rejoinTimer || roomFull || !players[myId]) return;
+  rejoinTimer = setTimeout(() => { rejoinTimer = 0; if (!(conn && conn.open)) joinRoom(joinCode); }, 2000);
 }
 function onHostData(id, m) {
   const B = players[id]; if (!B) return;
+  if (m.t === 'ka') { B.seen = now; return; }
   if (m.t === 'p') {
-    B.kind = m.k; B.head.fromArray(m.h); B.fwd.fromArray(m.f); B.seen = now;
+    B.kind = m.k; B.head.fromArray(m.h); B.fwd.fromArray(m.f); B.seen = now; B.posed = true;
     m.hs.forEach((x, i) => { const h = B.hands[i]; h.p.fromArray(x); h.grip = !!m.g[i]; h.auto = m.k === 'desk'; if (m.q) h.q.fromArray(m.q[i]); });
     B.noCatchUntil = m.nc ? now + m.nc : 0;
   }
@@ -727,8 +748,17 @@ let roomFull = false, lastState = 0;
 const net = { p: new THREE.Vector3(0, 1.2, 0), v: new THREE.Vector3(), t: 0 };
 function predictThrow(p, v) { ball.state = 'fly'; ball.holder = null; ball.p.copy(p); ball.v.copy(v); net.p.copy(p); net.v.copy(v); net.t = now + 0.25; }
 function onGuestData(m) {
-  if (m.t === 'hi') { myId = m.id; mkPlayer(myId, 'xr'); setStatus(`Connected as player ${'ABCD'.indexOf(myId) + 1}! Choose how to play`); showStep2(); return; }
-  if (m.t === 's') { lastState = now; if (G.msg === 'Lost connection to host') G.msgT = 0.01; }
+  if (m.t === 'hi') {
+    const old = players[myId] && myId !== m.id ? players[myId] : null;
+    if (old) { delete players[myId]; old.id = m.id; players[m.id] = old; }
+    const rejoin = !!players[m.id] || !!old;
+    myId = m.id; if (!players[myId]) mkPlayer(myId, view === 'desk' ? 'desk' : 'xr');
+    setStatus(`Connected as player ${'ABCD'.indexOf(myId) + 1}!` + (view ? '' : ' Choose how to play'));
+    if (rejoin) { G.msg = 'Reconnected!'; G.msgT = 2; }
+    if (!view) showStep2();
+    return;
+  }
+  if (m.t === 's') { lastState = now; if (G.msg === 'Waiting for host...') G.msgT = 0.01; }
   if (m.t === 's' && !players[myId]) return;
   if (m.t === 's') {
     const [x, y, z, vx, vy, vz, st, holder, hand] = m.b;
@@ -762,19 +792,20 @@ function onGuestData(m) {
 let netAcc = 0;
 function netTick(dt) {
   netAcc += dt; if (netAcc < 0.05) return; netAcc = 0;
-  if (mode === 'host') for (const [id, c] of conns) { const q = players[id]; if (q && q.seen && now - q.seen > 5) dropGuest(id, c); }
-  if (mode === 'guest' && lastState && now - lastState > 5 && G.msg !== 'Lost connection to host') { G.msg = 'Lost connection to host'; G.msgT = 999; setStatus('Lost connection to host'); }
+  if (mode === 'host') for (const [id, c] of conns) { const q = players[id]; if (q && q.seen && now - q.seen > 60) dropGuest(id, c); }
+  if (mode === 'guest' && lastState && now - lastState > 4 && G.msg !== 'Waiting for host...') { G.msg = 'Waiting for host...'; G.msgT = 999; }
   if (mode === 'host' && guestOn()) {
     const pose = pl => [pl.head.toArray(), pl.fwd.toArray(), pl.hands[0].p.toArray(), pl.hands[1].p.toArray(), pl.hands[0].q.toArray(), pl.hands[1].q.toArray(), pl.id === myId ? view : pl.kind];
     const r = a => a.map(v => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
     send({
       t: 's', b: r([...ball.p.toArray(), ...ball.v.toArray()]).concat([ball.state, ball.holder, ball.hand]),
       ph: G.phase, tl: G.timeLeft, sc: G.score, cb: G.combo, be: G.best,
-      pl: Object.fromEntries(Object.entries(players).filter(([k]) => k !== 'BOT').map(([k, q]) => [k, pose(q)])),
+      pl: Object.fromEntries(Object.entries(players).filter(([k, q]) => k !== 'BOT' && (!isGuestId(k) || (q.posed && now - q.seen < 3))).map(([k, q]) => [k, pose(q)])),
       tg: [...targets.values()].map(t => [t.id, t.type, t.level, ...r(t.p.toArray()), t.yaw, Object.values(t.hitBy).some(x => now - x < 6)]),
     });
   }
-  if (mode === 'guest' && players[myId]) {
+  if (mode === 'guest' && players[myId] && !view) send({ t: 'ka' });
+  else if (mode === 'guest' && players[myId]) {
     const B = players[myId];
     send({ t: 'p', k: view, h: B.head.toArray(), f: B.fwd.toArray(), hs: B.hands.map(h => h.p.toArray()), q: B.hands.map(h => h.q.toArray()), g: B.hands.map(h => h.grip), nc: B.noCatchUntil > now ? B.noCatchUntil - now : 0 });
   }
@@ -796,7 +827,7 @@ let now = 0;
 const clock = new THREE.Clock();
 function frame() {
   const dt = Math.min(0.05, clock.getDelta()); now += dt;
-  if (!mode || !view) { renderer.render(scene, camera); return; }
+  if (!mode || !view) { if (mode) netTick(dt); renderer.render(scene, camera); return; }
   world.updateMatrixWorld(true);
   if (view === 'xr' && !roomAligned && now < alignUntil && now > nextAlign) { nextAlign = now + 0.4; try { tryRoomAlign(); } catch (e) { console.warn(e); } }
   readLocalInput(dt);
@@ -915,4 +946,4 @@ $('bDesk').onclick = () => {
   hudMesh.visible = false;
 };
 // debug hook for automated tests
-window.__game = { G, ball, players, targets, startMode, localThrow, requestPull, THREE, get myId() { return myId; }, get mode() { return mode; } };
+window.__game = { G, ball, players, targets, startMode, localThrow, requestPull, conns, THREE, get myId() { return myId; }, get mode() { return mode; } };
