@@ -1,29 +1,29 @@
-# 充能传球 · Quest 3 双人合作 AR 原型
+# Charge Ball · Quest 3 co-op AR prototype
 
-three.js + WebXR（immersive-ar 透视模式），直接在 Quest 浏览器里打开网址就能玩，不需要 Unity，也不需要安装。
+three.js + WebXR (immersive-ar passthrough). Open the URL in Quest Browser and play: no Unity, no install.
 
-在线地址：https://boxxelf.github.io/scouthouse-ar/
+Live: https://boxxelf.github.io/scouthouse-ar/
 
-## 玩法
-- 两个人（或你 + AI 陪练）互相抛接能量球。每成功传一次，连击 +1，球变大变亮（⚡ 充能最高 5 级）。
-- 球掉地上、拿在手里或停在空中超过 5 秒，连击清零。
-- 气球：随便打。水晶：上面有几个白点就要 ⚡ 几级才能击碎。紫色双晶：两个人各打中一次（6 秒内）才碎。金色光环：把球扔过去，额外 +1 充能。
-- 3 分钟一局，抓住球开始。
+## How to play
+- Two players (or you + the AI partner) toss an energy ball back and forth. Every successful pass adds +1 combo and the ball grows brighter (⚡ charge, max 5).
+- Dropping the ball, or holding / parking it for more than 5 seconds, resets the combo.
+- Balloons: any hit pops them. Crystals: the number of white dots is the ⚡ charge needed to shatter. Purple twin crystals: both players must hit it within 6 seconds. Gold rings: throw the ball through for an extra ⚡.
+- 3-minute rounds. Grab the ball to start.
 
-## 头显操作
-- 握把或扳机：抓球（球飞过来时按住就能接住），甩手松开就是扔。轻轻松开 = 把球停在空中。
-- B / Y：把场地中心重新放到你前方 1.5 米。
-- A / X：双人校准。两个人轮流把手柄放在地上同一个标记点、朝同一个方向，按 A/X。
+## Headset controls
+- Grip or trigger: catch (hold it as the ball arrives). Swing and release to throw. A gentle release parks the ball in the air.
+- B / Y: move the play-area centre 1.5 m in front of you.
+- A / X: 2-player calibration. Both players place a controller on the same floor mark, facing the same direction, and press A/X.
 
-## 三种测试方式
-1. 单人 + AI 陪练：只要一个头显。
-2. 头显点“创建双人房间”，另一个人用电脑浏览器打开同一网址，输入房间码，选“在电脑上玩”。
-3. 两个头显：一个创建房间，一个加入，两人都做 A/X 校准。
+## Three ways to test
+1. Solo + AI partner: one headset only.
+2. Headset creates a room; a second player opens the same URL in a computer browser, enters the room code and picks "Play on computer".
+3. Two headsets: one creates, one joins, both calibrate with A/X.
 
-联机用 PeerJS 的免费公共信令服务器（0.peerjs.com）建立点对点连接，不需要自己的服务器。
+Multiplayer is peer-to-peer via PeerJS using its free public signalling server (0.peerjs.com). No server of your own is needed.
 
-## 换成 Tripo 模型
-把 .glb 放进 `models/`，在 `models/models.json` 里填文件名（ball、crystal、dual、balloon、ring、glove）。模型会自动缩放到合适大小，没填的继续用默认几何体。
+## Swapping in Tripo models
+Put .glb files in `models/` and list their file names in `models/models.json` (ball, crystal, dual, balloon, ring, glove). Models are auto-scaled. Empty entries keep the placeholder shapes.
 
-## 本地运行
-任意静态服务器即可，例如 `python3 -m http.server`。头显上测试需要 https。
+## Running locally
+Any static server, e.g. `python3 -m http.server`. Testing on the headset needs https.

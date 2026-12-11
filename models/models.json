@@ -1,5 +1,5 @@
 {
-  "_说明": "把 Tripo 导出的 .glb 放进 models 文件夹，然后在下面填文件名。留空 = 用默认几何体。",
+  "_readme": "Put Tripo-exported .glb files in the models folder and fill in the file names below. Empty = use the built-in placeholder shapes.",
   "ball": "",
   "crystal": "",
   "dual": "",

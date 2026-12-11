@@ -1,4 +1,4 @@
-// 充能传球 — 2-player co-op room-scale AR prototype (three.js + WebXR)
+// Charge Ball — 2-player co-op room-scale AR prototype (three.js + WebXR)
 import * as THREE from 'three';
 import { GLTFLoader } from './lib/GLTFLoader.js';
 
@@ -110,7 +110,7 @@ const isAuth = () => mode !== 'guest';
 const guestOn = () => mode === 'host' && conn && conn.open;
 const botOn = () => isAuth() && !guestOn();
 
-const G = { phase: 'lobby', timeLeft: CFG.roundTime, score: 0, combo: 0, best: 0, endT: -10, nextSpawn: 0, tid: 1, msg: '抓住能量球开始', msgT: 0 };
+const G = { phase: 'lobby', timeLeft: CFG.roundTime, score: 0, combo: 0, best: 0, endT: -10, nextSpawn: 0, tid: 1, msg: 'Grab the energy ball to start', msgT: 0 };
 const ball = { p: new THREE.Vector3(0, 1.2, 0), v: new THREE.Vector3(), state: 'hover', holder: null, hand: 0, lastThrower: null, stillT: 0, warned: false, dropped: false, restT: 0 };
 const players = {}; // id -> {head:Vector3, hands:[{p,grip,auto}], kind}
 function mkPlayer(id, kind) {
@@ -187,7 +187,7 @@ hudMesh.position.set(0, -0.32, -1.1); hudMesh.rotation.x = -0.25; hudMesh.render
 let hudKey = '';
 function drawHud() {
   const t = Math.max(0, Math.ceil(G.timeLeft)), mm = Math.floor(t / 60), ss = String(t % 60).padStart(2, '0');
-  const line1 = G.phase === 'play' ? `⏱ ${mm}:${ss}   分数 ${G.score}   连击 x${G.combo}   ⚡${charge()}` : `分数 ${G.score}   最佳 ${G.best}`;
+  const line1 = G.phase === 'play' ? `⏱ ${mm}:${ss}   Score ${G.score}   Combo x${G.combo}   ⚡${charge()}` : `Score ${G.score}   Best ${G.best}`;
   const line2 = G.msg || '';
   const key = line1 + '|' + line2;
   if (key === hudKey) return; hudKey = key;
@@ -219,7 +219,7 @@ function mkTargetMesh(t) {
     });
     if (mdl) { halves.forEach(h => h.visible = false); g.add(mdl); }
     g.userData.halves = halves; g.userData.spin = g;
-    const lbl = mkTextSprite('一起打!', '#c9b6ff', 0.35); lbl.position.y = 0.42; g.add(lbl);
+    const lbl = mkTextSprite('Team hit!', '#c9b6ff', 0.35); lbl.position.y = 0.42; g.add(lbl);
   } else if (t.type === 'balloon') {
     const col = [0xff5f5f, 0xffd24a, 0x5fff9a, 0xff8ae0][t.id % 4];
     const m = useModel('balloon') || new THREE.Mesh(new THREE.SphereGeometry(0.17, 20, 14), new THREE.MeshStandardMaterial({ color: col, roughness: 0.25, emissive: col, emissiveIntensity: 0.15 }));
@@ -298,7 +298,7 @@ function checkTargets(p0, p1) {
         const x = p0.clone().lerp(p1, d0 / (d0 - d1));
         if (x.distanceTo(t.p) < 0.37) {
           G.combo++; const s = addScore(150);
-          fx('ring', t.p, `穿环 +${s} 充能+1`, 0xffd34a); removeTarget(t);
+          fx('ring', t.p, `Ring +${s}  ⚡+1`, 0xffd34a); removeTarget(t);
         }
       }
       continue;
@@ -309,12 +309,12 @@ function checkTargets(p0, p1) {
     if (t.type === 'balloon') { const s = addScore(50); fx('pop', t.p, `+${s}`, 0xff8a8a); removeTarget(t); }
     else if (t.type === 'crystal') {
       if (charge() >= t.level) { const s = addScore(100 * t.level); fx('shatter', t.p, `+${s}`, LVL_COL[t.level]); removeTarget(t); }
-      else { bounceOff(t.p); fx('clink', t.p, `需要 ⚡${t.level}`, 0xffffff); }
+      else { bounceOff(t.p); fx('clink', t.p, `Need ⚡${t.level}`, 0xffffff); }
     } else if (t.type === 'dual') {
       const who = ball.lastThrower; t.hitBy[who] = now;
       const others = Object.entries(t.hitBy).filter(([k, v]) => k !== who && now - v < 6);
-      if (others.length) { const s = addScore(400); fx('shatter', t.p, `合作击碎! +${s}`, 0xb69bff); removeTarget(t); }
-      else { bounceOff(t.p); fx('clink', t.p, '再让队友打一下!', 0xc9b6ff); }
+      if (others.length) { const s = addScore(400); fx('shatter', t.p, `Team smash! +${s}`, 0xb69bff); removeTarget(t); }
+      else { bounceOff(t.p); fx('clink', t.p, 'Now your partner hits it!', 0xc9b6ff); }
     }
   }
 }
@@ -331,7 +331,7 @@ function catchBall(pid, hand) {
   if (G.phase !== 'play' && now > G.endT + 2.5) startRound();
   if (pass && G.phase === 'play') { G.combo++; G.score += 10 * charge(); }
   fx('catch', ball.p, pid, 0);
-  if (pass && G.combo > 1) popup(`连击 x${G.combo}`, ball.p.clone().add(new THREE.Vector3(0, 0.25, 0)), '#' + CHARGE_COL[charge()].toString(16).padStart(6, '0'));
+  if (pass && G.combo > 1) popup(`Combo x${G.combo}`, ball.p.clone().add(new THREE.Vector3(0, 0.25, 0)), '#' + CHARGE_COL[charge()].toString(16).padStart(6, '0'));
 }
 function aimAssist(from, v, pid) {
   const partnerId = Object.keys(players).find(k => k !== pid && (k !== 'BOT' || botOn()) && (k !== 'B' || guestOn()));
@@ -360,7 +360,7 @@ function throwBall(pid, hand, pos, vel) {
   fx('throw', pos);
 }
 function loseCombo(reason) {
-  if (G.phase === 'play' && G.combo > 0) say(`${reason}，连击清零`, 2);
+  if (G.phase === 'play' && G.combo > 0) say(`${reason} - combo lost`, 2);
   G.combo = 0;
 }
 function stepBall(dt) {
@@ -370,7 +370,7 @@ function stepBall(dt) {
   }
   if (ball.state === 'held' || ball.state === 'hover') {
     ball.stillT += dt;
-    if (G.phase === 'play' && ball.stillT > CFG.holdMax && !ball.warned) { ball.warned = true; loseCombo('拿太久了'); }
+    if (G.phase === 'play' && ball.stillT > CFG.holdMax && !ball.warned) { ball.warned = true; loseCombo('Held too long'); }
   }
   if (ball.state === 'fly') {
     const p0 = ball.p.clone();
@@ -379,11 +379,11 @@ function stepBall(dt) {
     if (G.phase === 'play') checkTargets(p0, ball.p);
     if (ball.p.y < CFG.ballR) {
       ball.p.y = CFG.ballR;
-      if (!ball.dropped) { ball.dropped = true; fx('drop', ball.p); loseCombo('球掉了'); }
+      if (!ball.dropped) { ball.dropped = true; fx('drop', ball.p); loseCombo('Dropped'); }
       ball.v.y = Math.abs(ball.v.y) * 0.4; ball.v.x *= 0.6; ball.v.z *= 0.6;
       if (ball.v.length() < 0.5) { ball.state = 'rest'; ball.restT = 0; }
     }
-    if (Math.hypot(ball.p.x, ball.p.z) > 9 || ball.p.y > 8) { ball.state = 'rest'; ball.restT = 0; ball.p.set(0, CFG.ballR, 0); loseCombo('球飞远了'); }
+    if (Math.hypot(ball.p.x, ball.p.z) > 9 || ball.p.y > 8) { ball.state = 'rest'; ball.restT = 0; ball.p.set(0, CFG.ballR, 0); loseCombo('Ball flew away'); }
   }
   if (ball.state === 'rest') { // lie on floor, then float back up to grab height
     ball.restT += dt;
@@ -410,12 +410,12 @@ function stepBall(dt) {
 function startRound() {
   for (const t of [...targets.values()]) removeTarget(t);
   Object.assign(G, { phase: 'play', timeLeft: CFG.roundTime, score: 0, combo: 0, nextSpawn: now + 1 });
-  fx('start', ball.p); say('开始！互相传球来充能', 2.5);
+  fx('start', ball.p); say('Go! Pass to charge the ball', 2.5);
 }
 function endRound() {
   G.phase = 'end'; G.endT = now; G.best = Math.max(G.best, G.score);
   for (const t of [...targets.values()]) removeTarget(t);
-  fx('end', ball.p); say(`时间到！得分 ${G.score}。抓球再来一局`, 6);
+  fx('end', ball.p); say(`Time! Score ${G.score}. Grab the ball to replay`, 6);
   if (ball.state !== 'held') { ball.state = 'hover'; ball.p.set(0, 1.2, 0); ball.v.set(0, 0, 0); }
 }
 function stepRound(dt) {
@@ -564,13 +564,13 @@ function calibrateAt(g) {
   g.getWorldPosition(tmpV); const p = tmpV.clone();
   const f = new THREE.Vector3(0, 0, -1).applyQuaternion(g.getWorldQuaternion(tmpQ)); f.y = 0; f.normalize();
   world.position.set(p.x, 0, p.z); world.rotation.set(0, Math.atan2(-f.x, -f.z), 0); world.updateMatrixWorld(true);
-  say('已校准：这里是场地中心', 2.5); haptic(1, 120);
+  say('Calibrated: this is the play-area centre', 2.5); haptic(1, 120);
 }
 function recentre() { // put centre 1.5 m in front of you (solo / quick reset)
   const cam = renderer.xr.getCamera(); cam.getWorldPosition(tmpV); const h = tmpV.clone();
   cam.getWorldDirection(tmpV); tmpV.y = 0; tmpV.normalize();
   world.position.set(h.x + tmpV.x * 1.5, 0, h.z + tmpV.z * 1.5); world.rotation.set(0, Math.atan2(-tmpV.x, -tmpV.z), 0); world.updateMatrixWorld(true);
-  say('场地中心已放到你前方', 2);
+  say('Play area centred in front of you', 2);
 }
 
 // ---------- networking (PeerJS: WebRTC peer-to-peer, free public signalling) ----------
@@ -580,28 +580,28 @@ const PEER_OPTS = qs.get('peerhost') ? { host: qs.get('peerhost'), port: +qs.get
 function send(m) { if (conn && conn.open) conn.send(m); }
 function hostRoom() {
   const code = Array.from({ length: 4 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random() * 32 | 0]).join('');
-  setStatus('正在创建房间…');
+  setStatus('Creating room...');
   peer = new Peer(PREFIX + code, PEER_OPTS);
-  peer.on('open', () => { $('code').textContent = code; $('codeBox').style.display = 'block'; setStatus('房间已创建，等待队友（也可以直接开始）'); });
+  peer.on('open', () => { $('code').textContent = code; $('codeBox').style.display = 'block'; setStatus('Room ready. Waiting for a partner (you can start now)'); });
   peer.on('connection', c => {
     if (conn && conn.open) { c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); }); return; }
     conn = c; mkPlayer('B', 'xr');
-    c.on('open', () => { setStatus('队友已加入！'); say('队友已加入！', 3); });
+    c.on('open', () => { setStatus('Partner joined!'); say('Partner joined!', 3); });
     c.on('data', onHostData);
-    c.on('close', () => { say('队友离开了，AI 陪练回来了', 3); setStatus('队友已断开'); if (ball.holder === 'B') { ball.state = 'hover'; ball.holder = null; } conn = null; });
+    c.on('close', () => { say('Partner left - AI partner is back', 3); setStatus('Partner disconnected'); if (ball.holder === 'B') { ball.state = 'hover'; ball.holder = null; } conn = null; });
   });
-  peer.on('error', e => setStatus('联机出错：' + e.type));
+  peer.on('error', e => setStatus('Connection error: ' + e.type));
 }
 function joinRoom(code) {
-  setStatus('正在连接…');
+  setStatus('Connecting...');
   peer = new Peer(PEER_OPTS);
   peer.on('open', () => {
     conn = peer.connect(PREFIX + code.toUpperCase(), { reliable: true });
-    conn.on('open', () => { setStatus('已连接！选择怎么玩'); showStep2(); });
+    conn.on('open', () => { setStatus('Connected! Choose how to play'); showStep2(); });
     conn.on('data', onGuestData);
-    conn.on('close', () => { setStatus('和主机断开了'); say('和主机断开了', 5); });
+    conn.on('close', () => { setStatus('Disconnected from host'); say('Disconnected from host', 5); });
   });
-  peer.on('error', e => setStatus(e.type === 'peer-unavailable' ? '找不到这个房间码' : '联机出错：' + e.type));
+  peer.on('error', e => setStatus(e.type === 'peer-unavailable' ? 'Room code not found' : 'Connection error: ' + e.type));
 }
 function onHostData(m) {
   const B = players.B; if (!B) return;
@@ -641,7 +641,7 @@ function onGuestData(m) {
   }
   if (m.t === 'fx') doFx(m.k, m.p, m.k === 'catch' ? m.x : m.x, m.c);
   if (m.t === 'msg') { G.msg = m.m; G.msgT = m.d; }
-  if (m.t === 'full') setStatus('房间已满');
+  if (m.t === 'full') setStatus('Room is full');
 }
 let netAcc = 0;
 function netTick(dt) {
@@ -684,7 +684,7 @@ function frame() {
   if (isAuth()) { stepBot(dt); stepBall(dt); stepRound(dt); }
   else { stepGuestBall(dt); if (G.phase === 'play') G.timeLeft -= dt; }
   netTick(dt);
-  if (G.msgT > 0) { G.msgT -= dt; if (G.msgT <= 0) G.msg = G.phase === 'play' ? '' : G.phase === 'end' ? `得分 ${G.score}。抓球再来一局` : '抓住能量球开始'; }
+  if (G.msgT > 0) { G.msgT -= dt; if (G.msgT <= 0) G.msg = G.phase === 'play' ? '' : G.phase === 'end' ? `Score ${G.score}. Grab the ball to replay` : 'Grab the energy ball to start'; }
   updateVisuals(dt);
   drawHud();
   renderer.render(scene, camera);
@@ -748,13 +748,13 @@ $('bSolo').onclick = () => startMode('solo');
 $('bHost').onclick = () => { startMode('host'); showStep2(); };
 $('bJoin').onclick = () => {
   const code = $('inCode').value.trim();
-  if (code.length !== 4) return setStatus('请输入 4 位房间码');
+  if (code.length !== 4) return setStatus('Enter the 4-letter room code');
   initAudio(); mode = 'guest'; myId = 'B'; mkPlayer('B', 'xr'); joinRoom(code);
 };
 
 async function checkAR() {
   const ok = navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
-  if (!ok) { $('bAR').disabled = true; $('bAR').textContent = '进入 AR（这个浏览器不支持，请用 Quest 浏览器）'; }
+  if (!ok) { $('bAR').disabled = true; $('bAR').textContent = 'AR not supported here - open in Quest Browser'; }
 }
 checkAR();
 $('bAR').onclick = async () => {
@@ -769,9 +769,9 @@ $('bAR').onclick = async () => {
     myGloves.forEach(g => g.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.color?.setHex(COL[myId]); o.material.emissive?.setHex(COL[myId]); } }));
     // first frame: drop the play-area centre 1.5 m in front of the player
     let placed = false;
-    const once = () => { if (!placed && renderer.xr.isPresenting) { placed = true; recentre(); say(mode === 'solo' ? '抓住能量球开始（握把或扳机）' : '把手柄放在地上的标记点，朝前按 A/X 校准', 5); } else if (!placed) setTimeout(once, 200); };
+    const once = () => { if (!placed && renderer.xr.isPresenting) { placed = true; recentre(); say(mode === 'solo' ? 'Grab the ball to start (grip or trigger)' : 'Put a controller on the floor mark, facing forward, press A/X to calibrate', 5); } else if (!placed) setTimeout(once, 200); };
     setTimeout(once, 600);
-  } catch (e) { setStatus('无法进入 AR：' + e.message); }
+  } catch (e) { setStatus('Could not enter AR: ' + e.message); }
 };
 $('bDesk').onclick = () => {
   initAudio();
