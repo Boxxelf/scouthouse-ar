@@ -13,13 +13,14 @@ Live: https://boxxelf.github.io/scouthouse-ar/
 ## Headset controls
 - Grip or trigger: catch (hold it as the ball arrives). Swing and release to throw. A gentle release parks the ball in the air.
 - Point and pull: if the ball is floating out of reach, point a controller at it (the laser turns gold) and squeeze grip or trigger. Keep holding and it flies into your hand.
-- B / Y: move the play-area centre 1 m in front of you.
-- A / X: 2-player calibration. Both players place a controller on the same floor mark, facing the same direction, and press A/X.
+- B / Y (solo only): move the play-area centre 1 m in front of you. Disabled in 2-player mode so it can't break calibration.
+- In 2-player headset mode no avatar is drawn for your partner: you see the real person through passthrough. Add `?avatars=1` to the URL to show avatars for checking calibration.
+- A / X: 2-player calibration (two points). Put two tape marks on the floor about 1.5 m apart. Each player: put the right controller on mark 1, press A; then on mark 2, press A. Mark 1 becomes the centre, mark 2 sets the direction.
 
 ## Three ways to test
 1. Solo + AI partner: one headset only.
 2. Headset creates a room; a second player opens the same URL in a computer browser, enters the room code and picks "Play on computer".
-3. Two headsets: one creates, one joins, both calibrate with A/X.
+3. Two headsets: one creates, one joins, both calibrate with A/X on the same two tape marks.
 
 Multiplayer is peer-to-peer via PeerJS using its free public signalling server (0.peerjs.com). No server of your own is needed.
 

@@ -571,7 +571,7 @@ function readLocalInput(dt) {
       if (gp?.buttons[5]?.pressed) pressB = true;
     });
     if (pressA && !me.prevA) calibrateAt(pressA.g);
-    if (pressB && !me.prevB) recentre();
+    if (pressB && !me.prevB) { if (mode === 'solo') recentre(); else say('B/Y is off in 2-player mode (it would break calibration)', 3); }
     me.prevA = !!pressA; me.prevB = pressB;
   } else {
     const speed = 2.2 * dt;
@@ -589,11 +589,19 @@ function readLocalInput(dt) {
   }
 }
 // XR calibration: put a controller on the shared floor mark, pointing at the room's "front", press A / X
+// Two-point calibration: mark 1 = centre, mark 2 = direction. Much more accurate than controller rotation.
+let calibP1 = null, calibT = 0;
 function calibrateAt(g) {
-  g.getWorldPosition(tmpV); const p = tmpV.clone();
-  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(g.getWorldQuaternion(tmpQ)); f.y = 0; f.normalize();
-  world.position.set(p.x, 0, p.z); world.rotation.set(0, Math.atan2(-f.x, -f.z), 0); world.updateMatrixWorld(true);
-  say('Calibrated: this is the play-area centre', 2.5); haptic(1, 120);
+  const p = g.getWorldPosition(new THREE.Vector3()); p.y = 0;
+  if (!calibP1 || now - calibT > 30) {
+    calibP1 = p; calibT = now; haptic(0.5, 80);
+    return say('Mark 1 saved. Put the same controller on mark 2, press A/X', 8);
+  }
+  const f = p.clone().sub(calibP1); f.y = 0;
+  if (f.length() < 0.5) return say('Mark 2 is too close to mark 1 (need 0.5 m+)', 4);
+  f.normalize();
+  world.position.set(calibP1.x, 0, calibP1.z); world.rotation.set(0, Math.atan2(-f.x, -f.z), 0); world.updateMatrixWorld(true);
+  calibP1 = null; say('Calibrated!', 3); haptic(1, 150);
 }
 function recentre() { // put centre 1 m in front of you (solo / quick reset)
   const cam = renderer.xr.getCamera(); cam.getWorldPosition(tmpV); const h = tmpV.clone();
@@ -657,7 +665,7 @@ function onGuestData(m) {
     for (const [id, pose] of Object.entries(m.pl)) {
       const pl = players[id] || mkPlayer(id, 'xr');
       pl.head.fromArray(pose[0]); pl.fwd.fromArray(pose[1]); pl.hands[0].p.fromArray(pose[2]); pl.hands[1].p.fromArray(pose[3]); pl.present = true;
-      pl.hands[0].q.fromArray(pose[4]); pl.hands[1].q.fromArray(pose[5]);
+      pl.hands[0].q.fromArray(pose[4]); pl.hands[1].q.fromArray(pose[5]); pl.kind = pose[6] || 'xr';
     }
     players.BOT && (players.BOT.present = !!m.pl.BOT);
     const seen = new Set();
@@ -677,7 +685,7 @@ let netAcc = 0;
 function netTick(dt) {
   netAcc += dt; if (netAcc < 0.05) return; netAcc = 0;
   if (mode === 'host' && guestOn()) {
-    const pose = pl => [pl.head.toArray(), pl.fwd.toArray(), pl.hands[0].p.toArray(), pl.hands[1].p.toArray(), pl.hands[0].q.toArray(), pl.hands[1].q.toArray()];
+    const pose = pl => [pl.head.toArray(), pl.fwd.toArray(), pl.hands[0].p.toArray(), pl.hands[1].p.toArray(), pl.hands[0].q.toArray(), pl.hands[1].q.toArray(), view];
     const r = a => a.map(v => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
     send({
       t: 's', b: r([...ball.p.toArray(), ...ball.v.toArray()]).concat([ball.state, ball.holder, ball.hand]),
@@ -739,7 +747,9 @@ function updateVisuals(dt) {
   // avatars
   for (const id of ['A', 'B', 'BOT']) {
     const pl = players[id], av = avatars[id];
-    const show = pl && id !== myId && (id === 'BOT' ? (isAuth() ? botOn() : pl.present) : isAuth() ? guestOn() : pl.present);
+    // in passthrough you see a headset partner for real, so only draw avatars for the bot and desktop players (?avatars=1 to always draw)
+    const realPerson = view === 'xr' && id !== 'BOT' && pl && pl.kind === 'xr' && !qs.has('avatars');
+    const show = pl && id !== myId && !realPerson && (id === 'BOT' ? (isAuth() ? botOn() : pl.present) : isAuth() ? guestOn() : pl.present);
     av.visible = !!show;
     if (show) poseAvatar(av, pl);
   }
