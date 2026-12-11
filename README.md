@@ -10,7 +10,13 @@ Live: https://boxxelf.github.io/scouthouse-ar/
 - Balloons: any hit pops them. Crystals: the number of white dots is the ⚡ charge needed to shatter. Purple twin crystals: both players must hit it within 6 seconds. Gold rings: throw the ball through for an extra ⚡.
 - 3-minute rounds. Grab the ball to start.
 
+## Room alignment (no controllers needed)
+On entering AR the game reads the Quest room scan (Settings > Physical Space > Space Setup) and puts the play-area centre in the middle of the scanned floor, with the arrow pointing at the door (or a window, or furniture if there is no door). It lands in the same place every session, and two headsets that each scanned the same room line up automatically. Allow the "spatial data" permission when asked.
+
+If no room scan is found: in solo the centre goes 1 m in front of you; in 2-player, each player touches floor mark 1 with a hand or controller and pinches/grips, then mark 2.
+
 ## Headset controls
+- Hand tracking works too: pinch = grip.
 - Grip or trigger: catch (hold it as the ball arrives). Swing and release to throw. A gentle release parks the ball in the air.
 - Point and pull: if the ball is floating out of reach, point a controller at it (the laser turns gold) and squeeze grip or trigger. Keep holding and it flies into your hand.
 - B / Y (solo only): move the play-area centre 1 m in front of you. Disabled in 2-player mode so it can't break calibration.

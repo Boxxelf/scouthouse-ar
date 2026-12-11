@@ -553,7 +553,8 @@ function readLocalInput(dt) {
       g.getWorldPosition(tmpV); h.p.copy(toGame(tmpV));
       g.getWorldQuaternion(tmpQ); h.q.copy(worldInvQ.copy(world.quaternion).invert().multiply(tmpQ));
       myGloves[i].position.copy(g.getWorldPosition(new THREE.Vector3())); myGloves[i].quaternion.copy(tmpQ);
-      const grip = !!gp && ((gp.buttons[1]?.value || 0) > 0.5 || (gp.buttons[0]?.value || 0) > 0.5);
+      const grip = (!!gp && ((gp.buttons[1]?.value || 0) > 0.5 || (gp.buttons[0]?.value || 0) > 0.5)) || !!pinch.get(src);
+      if (grip && !me.prevGrip[hi] && mode !== 'solo' && g.getWorldPosition(new THREE.Vector3()).y < 0.2 && h.p.distanceTo(ball.p) > 0.5) calibrateAt(g);
       h.grip = grip;
       if (myGloves[i].userData.ring) myGloves[i].userData.ring.material.opacity = grip ? 1 : 0.4;
       const ray = rays[i], aim = canPull() && aimingAtBall(ray);
@@ -589,13 +590,62 @@ function readLocalInput(dt) {
   }
 }
 // XR calibration: put a controller on the shared floor mark, pointing at the room's "front", press A / X
+// ---------- automatic alignment from the Quest room scan (Space Setup) ----------
+// Origin = centre of the scanned floor; forward = toward the door (or window, or furniture).
+// Both headsets that scanned the same room get the same frame, with no controllers needed.
+let roomAligned = false, alignUntil = 0, nextAlign = 0;
+const pinch = new Map();
+function polyCentroid(pts) { // area-weighted centroid in xz
+  let A = 0, cx = 0, cz = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length], k = a.x * b.z - b.x * a.z;
+    A += k; cx += (a.x + b.x) * k; cz += (a.z + b.z) * k;
+  }
+  if (Math.abs(A) < 1e-6) { const c = pts.reduce((s, p) => s.add(p), new THREE.Vector3()).divideScalar(pts.length); return { c, area: 0 }; }
+  return { c: new THREE.Vector3(cx / (3 * A), 0, cz / (3 * A)), area: Math.abs(A / 2) };
+}
+function tryRoomAlign() {
+  const frame = renderer.xr.getFrame(), ref = renderer.xr.getReferenceSpace();
+  const planes = frame && frame.detectedPlanes;
+  if (!planes || planes.size === 0) return false;
+  let floor = null; const doors = [], windows = [], furn = [];
+  for (const pl of planes) {
+    const pose = frame.getPose(pl.planeSpace, ref); if (!pose) continue;
+    const m = new THREE.Matrix4().fromArray(pose.transform.matrix);
+    const pts = pl.polygon.map(q => new THREE.Vector3(q.x, q.y, q.z).applyMatrix4(m));
+    if (pts.length < 3) continue;
+    const lbl = (pl.semanticLabel || '').toLowerCase();
+    const avg = pts.reduce((s, p) => s.add(p), new THREE.Vector3()).divideScalar(pts.length);
+    const size = new THREE.Box3().setFromPoints(pts).getSize(new THREE.Vector3()).length();
+    const item = { pts, avg, size, lbl, horiz: pl.orientation === 'horizontal' };
+    if (lbl === 'floor' || (!lbl && item.horiz && avg.y < 0.15)) { const pc = polyCentroid(pts); if (!floor || pc.area > floor.area) floor = { ...item, ...pc }; }
+    else if (lbl.includes('door')) doors.push(item);
+    else if (lbl.includes('window')) windows.push(item);
+    else if (lbl && !['wall', 'ceiling', 'floor', 'wall art', 'other'].includes(lbl)) furn.push(item);
+  }
+  if (!floor) return false;
+  const pick = list => list.sort((a, b) => b.size - a.size)[0];
+  let toward = null, what = '';
+  if (doors.length) { toward = pick(doors).avg; what = 'door'; }
+  else if (windows.length) { toward = pick(windows).avg; what = 'window'; }
+  else if (furn.length) { toward = furn.reduce((s, f) => s.add(f.avg.clone().multiplyScalar(f.size)), new THREE.Vector3()).divideScalar(furn.reduce((s, f) => s + f.size, 0)); what = 'furniture'; }
+  if (!toward) return false;
+  const f = toward.clone().sub(floor.c); f.y = 0;
+  if (f.length() < 0.3) return false;
+  f.normalize();
+  world.position.set(floor.c.x, 0, floor.c.z); world.rotation.set(0, Math.atan2(-f.x, -f.z), 0); world.updateMatrixWorld(true);
+  roomAligned = true;
+  say(`Aligned to room scan (${what}). Arrow points to the ${what}`, 5);
+  return true;
+}
+
 // Two-point calibration: mark 1 = centre, mark 2 = direction. Much more accurate than controller rotation.
 let calibP1 = null, calibT = 0;
 function calibrateAt(g) {
   const p = g.getWorldPosition(new THREE.Vector3()); p.y = 0;
   if (!calibP1 || now - calibT > 30) {
     calibP1 = p; calibT = now; haptic(0.5, 80);
-    return say('Mark 1 saved. Put the same controller on mark 2, press A/X', 8);
+    return say('Mark 1 saved. Now touch mark 2 the same way', 8);
   }
   const f = p.clone().sub(calibP1); f.y = 0;
   if (f.length() < 0.5) return say('Mark 2 is too close to mark 1 (need 0.5 m+)', 4);
@@ -718,6 +768,7 @@ function frame() {
   const dt = Math.min(0.05, clock.getDelta()); now += dt;
   if (!mode || !view) { renderer.render(scene, camera); return; }
   world.updateMatrixWorld(true);
+  if (view === 'xr' && !roomAligned && now < alignUntil && now > nextAlign) { nextAlign = now + 0.4; try { tryRoomAlign(); } catch (e) { console.warn(e); } }
   readLocalInput(dt);
   if (isAuth()) { stepBot(dt); stepBall(dt); stepRound(dt); }
   else { stepGuestBall(dt); if (G.phase === 'play') G.timeLeft -= dt; }
@@ -800,7 +851,10 @@ checkAR();
 $('bAR').onclick = async () => {
   initAudio();
   try {
-    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['bounded-floor', 'hand-tracking'] });
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['hand-tracking', 'plane-detection'] });
+    pinch.clear();
+    session.addEventListener('selectstart', e => pinch.set(e.inputSource, true));
+    session.addEventListener('selectend', e => pinch.set(e.inputSource, false));
     await renderer.xr.setSession(session);
     view = 'xr'; players[myId].kind = 'xr';
     deskEnv.visible = false; scene.background = null; renderer.setClearColor(0x000000, 0);
@@ -809,7 +863,15 @@ $('bAR').onclick = async () => {
     myGloves.forEach(g => g.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.color?.setHex(COL[myId]); o.material.emissive?.setHex(COL[myId]); } }));
     // first frame: drop the play-area centre 1 m in front of the player
     let placed = false;
-    const once = () => { if (!placed && renderer.xr.isPresenting) { placed = true; recentre(); say(mode === 'solo' ? 'Grab the ball to start (grip or trigger)' : 'Put a controller on the floor mark, facing forward, press A/X to calibrate', 5); } else if (!placed) setTimeout(once, 200); };
+    // try to align to the Quest room scan for a few seconds; otherwise fall back
+    roomAligned = false; alignUntil = now + 5;
+    const once = () => {
+      if (!renderer.xr.isPresenting) return setTimeout(once, 200);
+      if (roomAligned) return;
+      if (now < alignUntil) return setTimeout(once, 200);
+      if (mode === 'solo') { recentre(); say('No room scan found. Grab the ball to start', 5); }
+      else { recentre(); say('No room scan. Touch floor mark 1 and pinch/grip, then mark 2', 8); }
+    };
     setTimeout(once, 600);
   } catch (e) { setStatus('Could not enter AR: ' + e.message); }
 };
