@@ -1,0 +1,785 @@
+// 充能传球 — 2-player co-op room-scale AR prototype (three.js + WebXR)
+import * as THREE from 'three';
+import { GLTFLoader } from './lib/GLTFLoader.js';
+
+// ---------- tuning ----------
+const CFG = {
+  roundTime: 180,      // seconds per round
+  g: -5.5,             // gravity (lighter than real, easier to catch)
+  ballR: 0.09,
+  catchR: 0.3,         // XR hand catch radius
+  deskCatchR: 0.65,    // desktop player auto-catch radius
+  botCatchR: 0.85,
+  holdWarn: 3, holdMax: 5,   // seconds holding/parking ball before combo is lost
+  maxCharge: 5,
+  areaR: 2.2,          // target spawn radius around the play-area centre
+  maxTargets: 6,
+  throwBoost: 1.35, maxSpeed: 12,
+  assist: 0.55,        // aim-assist blend toward partner (0 = off)
+};
+const COL = { A: 0x3ee8ff, B: 0xff5fa8, BOT: 0xffc94a };
+const CHARGE_COL = [0x6aa8ff, 0x3ee8ff, 0x4dffa0, 0xd6ff4a, 0xffb13d, 0xff4fd8];
+const LVL_COL = [0, 0x58a6ff, 0xb46bff, 0xff4a5e];
+
+// ---------- DOM ----------
+const $ = id => document.getElementById(id);
+const statusEl = $('status'), hudEl = $('hud');
+const setStatus = t => statusEl.textContent = t;
+
+// ---------- three setup ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 60);
+camera.position.set(0, 1.6, 1.5);
+scene.add(camera);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334455, 2.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.5); sun.position.set(2, 5, 3); scene.add(sun);
+addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); renderer.setSize(innerWidth, innerHeight); });
+
+// world = shared game frame (calibrated origin = centre of play area, floor at y=0)
+const world = new THREE.Group(); scene.add(world);
+
+// desktop-only environment
+const deskEnv = new THREE.Group(); scene.add(deskEnv);
+{
+  const grid = new THREE.GridHelper(12, 24, 0x2c5a80, 0x173450); deskEnv.add(grid);
+  const fl = new THREE.Mesh(new THREE.CircleGeometry(8, 48), new THREE.MeshStandardMaterial({ color: 0x0f2236 }));
+  fl.rotation.x = -Math.PI / 2; fl.position.y = -0.01; deskEnv.add(fl);
+}
+// floor markers (play-area centre + boundary), in game frame
+{
+  const m = new THREE.Mesh(new THREE.RingGeometry(0.12, 0.17, 32), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.7 }));
+  m.rotation.x = -Math.PI / 2; m.position.y = 0.005; world.add(m);
+  const arrow = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.14, 3), m.material);
+  arrow.rotation.x = -Math.PI / 2; arrow.position.set(0, 0.005, -0.26); world.add(arrow);
+  const b = new THREE.Mesh(new THREE.RingGeometry(CFG.areaR + 0.5, CFG.areaR + 0.53, 96), new THREE.MeshBasicMaterial({ color: 0x3ee8ff, transparent: true, opacity: 0.25 }));
+  b.rotation.x = -Math.PI / 2; b.position.y = 0.005; world.add(b);
+}
+
+// ---------- optional GLB models (drop Tripo exports into /models and list them in models.json) ----------
+const MODEL_SIZE = { ball: 0.22, crystal: 0.4, dual: 0.45, balloon: 0.45, ring: 0.9, glove: 0.16, bot: 1.7 };
+const models = {};
+fetch('./models/models.json').then(r => r.ok ? r.json() : {}).then(list => {
+  const loader = new GLTFLoader();
+  for (const [key, file] of Object.entries(list)) {
+    if (!file || key.startsWith('_')) continue;
+    loader.load('./models/' + file, gltf => {
+      const o = gltf.scene, box = new THREE.Box3().setFromObject(o), size = box.getSize(new THREE.Vector3());
+      const s = (MODEL_SIZE[key] || 0.4) / Math.max(size.x, size.y, size.z, 1e-6);
+      o.scale.setScalar(s); o.position.copy(box.getCenter(new THREE.Vector3()).multiplyScalar(-s));
+      const wrap = new THREE.Group(); wrap.add(o); models[key] = wrap;
+      console.log('model loaded', key); onModelLoaded(key);
+    }, undefined, e => console.warn('model failed', key, e));
+  }
+}).catch(() => {});
+const useModel = key => models[key] ? models[key].clone(true) : null;
+
+// ---------- audio ----------
+let actx = null;
+function beep(f, d = 0.12, type = 'sine', vol = 0.18, slide = 0) {
+  if (!actx) return;
+  const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime;
+  o.type = type; o.frequency.setValueAtTime(f, t); if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(40, f + slide), t + d);
+  g.gain.setValueAtTime(vol, t); g.gain.exponentialRampToValueAtTime(0.001, t + d);
+  o.connect(g).connect(actx.destination); o.start(t); o.stop(t + d);
+}
+const SFX = {
+  catch: c => beep(440 + c * 90, 0.14, 'triangle'),
+  throw: () => beep(300, 0.15, 'sine', 0.12, 300),
+  drop: () => beep(160, 0.35, 'sawtooth', 0.12, -100),
+  shatter: () => { beep(1200, 0.25, 'square', 0.08, -600); beep(1800, 0.2, 'triangle', 0.1, -900); },
+  pop: () => beep(700, 0.08, 'square', 0.15, -500),
+  ring: () => { beep(660, 0.15, 'sine'); setTimeout(() => beep(990, 0.2, 'sine'), 90); },
+  clink: () => beep(2200, 0.06, 'square', 0.06),
+  start: () => [523, 659, 784].forEach((f, i) => setTimeout(() => beep(f, 0.2, 'triangle'), i * 120)),
+  end: () => [784, 659, 523, 392].forEach((f, i) => setTimeout(() => beep(f, 0.25, 'triangle'), i * 150)),
+};
+
+// ---------- game state ----------
+let mode = null;          // 'solo' | 'host' | 'guest'
+let view = null;          // 'xr' | 'desk'
+let myId = 'A';
+let conn = null, peer = null;
+const isAuth = () => mode !== 'guest';
+const guestOn = () => mode === 'host' && conn && conn.open;
+const botOn = () => isAuth() && !guestOn();
+
+const G = { phase: 'lobby', timeLeft: CFG.roundTime, score: 0, combo: 0, best: 0, endT: -10, nextSpawn: 0, tid: 1, msg: '抓住能量球开始', msgT: 0 };
+const ball = { p: new THREE.Vector3(0, 1.2, 0), v: new THREE.Vector3(), state: 'hover', holder: null, hand: 0, lastThrower: null, stillT: 0, warned: false, dropped: false, restT: 0 };
+const players = {}; // id -> {head:Vector3, hands:[{p,grip,auto}], kind}
+function mkPlayer(id, kind) {
+  return players[id] = { id, kind, head: new THREE.Vector3(0, 1.6, 1.5), fwd: new THREE.Vector3(0, 0, -1), hands: [0, 1].map(() => ({ p: new THREE.Vector3(0, 1.2, 1.3), grip: false, auto: false, q: new THREE.Quaternion() })), seen: 0 };
+}
+const charge = () => Math.min(CFG.maxCharge, G.combo);
+const targets = new Map(); // id -> target
+
+// ---------- visuals: ball ----------
+const ballObj = new THREE.Group(); world.add(ballObj);
+const coreMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: CHARGE_COL[0], emissiveIntensity: 1.2, roughness: 0.3 });
+const core = new THREE.Mesh(new THREE.SphereGeometry(CFG.ballR, 24, 16), coreMat); ballObj.add(core);
+const glowMat = new THREE.MeshBasicMaterial({ color: CHARGE_COL[0], transparent: true, opacity: 0.25, blending: THREE.AdditiveBlending, depthWrite: false });
+const glow = new THREE.Mesh(new THREE.SphereGeometry(CFG.ballR * 1.9, 20, 12), glowMat); ballObj.add(glow);
+const ballLight = new THREE.PointLight(CHARGE_COL[0], 1, 2.5); ballObj.add(ballLight);
+let ballShell = null;
+const trail = Array.from({ length: 10 }, () => { const m = new THREE.Mesh(new THREE.SphereGeometry(CFG.ballR * 0.6, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })); world.add(m); return m; });
+let trailI = 0;
+
+// ---------- visuals: avatars ----------
+function mkGlove(color) {
+  const m = useModel('glove');
+  if (m) return m;
+  const g = new THREE.Group();
+  const palm = new THREE.Mesh(new THREE.SphereGeometry(0.055, 16, 12), new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.4, roughness: 0.4 }));
+  palm.scale.set(1, 0.6, 1.2); g.add(palm);
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(0.07, 0.008, 6, 24), new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.6 }));
+  ring.rotation.x = Math.PI / 2; g.add(ring); g.userData.ring = ring;
+  return g;
+}
+function mkAvatar(color, isBot) {
+  const g = new THREE.Group();
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.13, 20, 14), new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.25 }));
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.06, 0.06), new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.2 }));
+  visor.position.set(0, 0.02, -0.11); head.add(visor);
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.2, 0.7, 16), new THREE.MeshStandardMaterial({ color, transparent: true, opacity: 0.35 }));
+  const hands = [mkGlove(color), mkGlove(color)];
+  g.add(head, body, ...hands);
+  g.userData = { head, body, hands };
+  world.add(g); g.visible = false;
+  return g;
+}
+const avatars = { A: mkAvatar(COL.A), B: mkAvatar(COL.B), BOT: mkAvatar(COL.BOT, true) };
+function poseAvatar(av, pl) {
+  const { head, body, hands } = av.userData;
+  head.position.copy(pl.head);
+  head.rotation.set(0, Math.atan2(-pl.fwd.x, -pl.fwd.z), 0);
+  body.position.set(pl.head.x, Math.max(0.4, pl.head.y - 0.55), pl.head.z);
+  pl.hands.forEach((h, i) => { hands[i].position.copy(h.p); hands[i].quaternion.copy(h.q); hands[i].scale.setScalar(h.grip ? 0.8 : 1); });
+}
+// local XR gloves (scene space, follow controllers)
+const myGloves = [mkGlove(COL.A), mkGlove(COL.A)];
+myGloves.forEach(g => { g.visible = false; scene.add(g); });
+
+// ---------- visuals: text ----------
+function textCanvas(w, h) { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+function mkTextSprite(text, color = '#fff', scale = 0.5) {
+  const c = textCanvas(512, 128), x = c.getContext('2d');
+  x.font = 'bold 64px system-ui, sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.lineWidth = 10; x.strokeStyle = 'rgba(0,0,0,.6)'; x.strokeText(text, 256, 64); x.fillStyle = color; x.fillText(text, 256, 64);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false }));
+  s.scale.set(scale, scale / 4, 1); s.renderOrder = 10; return s;
+}
+const popups = [];
+function popup(text, p, color = '#fff') {
+  const s = mkTextSprite(text, color, 0.6); s.position.copy(p); world.add(s);
+  popups.push({ s, t: 0 });
+}
+// head-locked HUD panel
+const hudC = textCanvas(1024, 256), hudX = hudC.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudC);
+const hudMesh = new THREE.Mesh(new THREE.PlaneGeometry(0.64, 0.16), new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, depthTest: false }));
+hudMesh.position.set(0, -0.32, -1.1); hudMesh.rotation.x = -0.25; hudMesh.renderOrder = 20; camera.add(hudMesh);
+let hudKey = '';
+function drawHud() {
+  const t = Math.max(0, Math.ceil(G.timeLeft)), mm = Math.floor(t / 60), ss = String(t % 60).padStart(2, '0');
+  const line1 = G.phase === 'play' ? `⏱ ${mm}:${ss}   分数 ${G.score}   连击 x${G.combo}   ⚡${charge()}` : `分数 ${G.score}   最佳 ${G.best}`;
+  const line2 = G.msg || '';
+  const key = line1 + '|' + line2;
+  if (key === hudKey) return; hudKey = key;
+  hudX.clearRect(0, 0, 1024, 256);
+  hudX.fillStyle = 'rgba(6,20,32,.55)'; hudX.beginPath(); hudX.roundRect(8, 8, 1008, 240, 40); hudX.fill();
+  hudX.textAlign = 'center'; hudX.fillStyle = '#eaf6ff'; hudX.font = 'bold 64px system-ui, sans-serif'; hudX.fillText(line1, 512, 100);
+  hudX.fillStyle = '#ffc94a'; hudX.font = 'bold 54px system-ui, sans-serif'; hudX.fillText(line2, 512, 195);
+  hudTex.needsUpdate = true;
+  hudEl.textContent = line1 + '\n' + line2;
+}
+function say(msg, dur = 2.5) { G.msg = msg; G.msgT = dur; if (mode === 'host') send({ t: 'msg', m: msg, d: dur }); }
+
+// ---------- visuals: targets ----------
+function mkTargetMesh(t) {
+  const g = new THREE.Group();
+  if (t.type === 'crystal') {
+    const m = useModel('crystal') || new THREE.Mesh(new THREE.OctahedronGeometry(0.16, 0), new THREE.MeshStandardMaterial({ color: LVL_COL[t.level], emissive: LVL_COL[t.level], emissiveIntensity: 0.6, flatShading: true, transparent: true, opacity: 0.9 }));
+    if (!models.crystal) m.scale.y = 1.6;
+    g.add(m); g.userData.spin = m;
+    for (let i = 0; i < t.level; i++) { // level pips
+      const pip = new THREE.Mesh(new THREE.SphereGeometry(0.025, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+      pip.position.set((i - (t.level - 1) / 2) * 0.08, 0.36, 0); g.add(pip);
+    }
+  } else if (t.type === 'dual') {
+    const mdl = useModel('dual') || useModel('crystal');
+    const halves = [COL.A, 0xffffff].map((c, i) => {
+      const m = new THREE.Mesh(new THREE.OctahedronGeometry(0.14, 0), new THREE.MeshStandardMaterial({ color: 0x9b7bff, emissive: 0x6040ff, emissiveIntensity: 0.4, flatShading: true }));
+      m.scale.y = 1.7; m.position.x = i ? 0.1 : -0.1; g.add(m); return m;
+    });
+    if (mdl) { halves.forEach(h => h.visible = false); g.add(mdl); }
+    g.userData.halves = halves; g.userData.spin = g;
+    const lbl = mkTextSprite('一起打!', '#c9b6ff', 0.35); lbl.position.y = 0.42; g.add(lbl);
+  } else if (t.type === 'balloon') {
+    const col = [0xff5f5f, 0xffd24a, 0x5fff9a, 0xff8ae0][t.id % 4];
+    const m = useModel('balloon') || new THREE.Mesh(new THREE.SphereGeometry(0.17, 20, 14), new THREE.MeshStandardMaterial({ color: col, roughness: 0.25, emissive: col, emissiveIntensity: 0.15 }));
+    if (!models.balloon) m.scale.set(1, 1.2, 1);
+    g.add(m);
+    const str = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.5), new THREE.MeshBasicMaterial({ color: 0xffffff }));
+    str.position.y = -0.45; g.add(str);
+  } else if (t.type === 'ring') {
+    const m = useModel('ring') || new THREE.Mesh(new THREE.TorusGeometry(0.4, 0.04, 10, 40), new THREE.MeshStandardMaterial({ color: 0xffd34a, emissive: 0xffa400, emissiveIntensity: 0.8 }));
+    g.add(m); g.userData.ringMesh = m;
+  }
+  g.position.copy(t.p); g.rotation.y = t.yaw || 0;
+  world.add(g);
+  return g;
+}
+function onModelLoaded(key) {
+  if (key === 'ball') { if (ballShell) ballObj.remove(ballShell); ballShell = useModel('ball'); ballObj.add(ballShell); }
+  if (key === 'glove') myGloves.forEach((g, i) => { scene.remove(g); myGloves[i] = mkGlove(COL[myId] || COL.A); scene.add(myGloves[i]); });
+  for (const t of targets.values()) { world.remove(t.mesh); t.mesh = mkTargetMesh(t); }
+}
+const shards = [];
+function burst(p, color, n = 14) {
+  for (let i = 0; i < n; i++) {
+    const m = new THREE.Mesh(new THREE.TetrahedronGeometry(0.03 + Math.random() * 0.03), new THREE.MeshBasicMaterial({ color, transparent: true }));
+    m.position.copy(p); world.add(m);
+    shards.push({ m, v: new THREE.Vector3((Math.random() - 0.5) * 3, Math.random() * 3, (Math.random() - 0.5) * 3), t: 0 });
+  }
+}
+// fx are triggered by authority and mirrored to guest
+function fx(kind, p, text, color) {
+  doFx(kind, p, text, color);
+  if (mode === 'host') send({ t: 'fx', k: kind, p: p.toArray(), x: text, c: color });
+}
+function doFx(kind, p, text, color) {
+  p = new THREE.Vector3().fromArray(p.toArray ? p.toArray() : p);
+  if (kind === 'shatter') { SFX.shatter(); burst(p, color || 0x9be8ff, 18); }
+  if (kind === 'pop') { SFX.pop(); burst(p, color || 0xff6060, 10); }
+  if (kind === 'ring') { SFX.ring(); burst(p, 0xffd34a, 12); }
+  if (kind === 'clink') SFX.clink();
+  if (kind === 'drop') SFX.drop();
+  if (kind === 'throw') SFX.throw();
+  if (kind === 'catch') { SFX.catch(charge()); if (text === myId) haptic(0.6, 60); }
+  if (kind === 'start') SFX.start();
+  if (kind === 'end') SFX.end();
+  if (text && kind !== 'catch') popup(text, p.clone().add(new THREE.Vector3(0, 0.25, 0)), '#' + (color || 0xffffff).toString(16).padStart(6, '0'));
+}
+
+// ---------- targets (authority) ----------
+function spawnTarget() {
+  const r = Math.random();
+  const elapsed = CFG.roundTime - G.timeLeft;
+  let type = r < 0.33 ? 'balloon' : r < 0.7 ? 'crystal' : r < 0.88 ? 'ring' : 'dual';
+  const heads = Object.values(players).map(p => p.head);
+  for (let tries = 0; tries < 20; tries++) {
+    const a = Math.random() * Math.PI * 2, rad = 0.4 + Math.random() * CFG.areaR;
+    const p = new THREE.Vector3(Math.cos(a) * rad, 0.8 + Math.random() * 1.3, Math.sin(a) * rad);
+    if (heads.some(h => Math.hypot(h.x - p.x, h.z - p.z) < 0.8)) continue;
+    if ([...targets.values()].some(t => t.p.distanceTo(p) < 0.7)) continue;
+    const maxLvl = elapsed < 40 ? 1 : elapsed < 90 ? 2 : 3;
+    const t = { id: G.tid++, type, level: type === 'crystal' ? 1 + Math.floor(Math.random() * maxLvl) : 1, p, base: p.clone(), yaw: Math.atan2(p.x, p.z) + (Math.random() - 0.5) * 0.8, born: now, hitBy: {}, cool: 0 };
+    t.mesh = mkTargetMesh(t); targets.set(t.id, t);
+    return;
+  }
+}
+function removeTarget(t) { world.remove(t.mesh); targets.delete(t.id); }
+const mult = () => 1 + 0.2 * G.combo;
+function addScore(base) { const s = Math.round(base * mult()); G.score += s; return s; }
+
+function checkTargets(p0, p1) {
+  for (const t of targets.values()) {
+    if (now < t.cool) continue;
+    if (t.type === 'ring') {
+      const n = new THREE.Vector3(Math.sin(t.yaw), 0, Math.cos(t.yaw));
+      const d0 = p0.clone().sub(t.p).dot(n), d1 = p1.clone().sub(t.p).dot(n);
+      if (d0 * d1 < 0) {
+        const x = p0.clone().lerp(p1, d0 / (d0 - d1));
+        if (x.distanceTo(t.p) < 0.37) {
+          G.combo++; const s = addScore(150);
+          fx('ring', t.p, `穿环 +${s} 充能+1`, 0xffd34a); removeTarget(t);
+        }
+      }
+      continue;
+    }
+    const rad = t.type === 'balloon' ? 0.2 : 0.2;
+    if (p1.distanceTo(t.p) > rad + CFG.ballR) continue;
+    t.cool = now + 0.35;
+    if (t.type === 'balloon') { const s = addScore(50); fx('pop', t.p, `+${s}`, 0xff8a8a); removeTarget(t); }
+    else if (t.type === 'crystal') {
+      if (charge() >= t.level) { const s = addScore(100 * t.level); fx('shatter', t.p, `+${s}`, LVL_COL[t.level]); removeTarget(t); }
+      else { bounceOff(t.p); fx('clink', t.p, `需要 ⚡${t.level}`, 0xffffff); }
+    } else if (t.type === 'dual') {
+      const who = ball.lastThrower; t.hitBy[who] = now;
+      const others = Object.entries(t.hitBy).filter(([k, v]) => k !== who && now - v < 6);
+      if (others.length) { const s = addScore(400); fx('shatter', t.p, `合作击碎! +${s}`, 0xb69bff); removeTarget(t); }
+      else { bounceOff(t.p); fx('clink', t.p, '再让队友打一下!', 0xc9b6ff); }
+    }
+  }
+}
+function bounceOff(c) {
+  const n = ball.p.clone().sub(c).normalize();
+  const vn = ball.v.dot(n); if (vn < 0) ball.v.addScaledVector(n, -2 * vn);
+  ball.v.multiplyScalar(0.6);
+}
+
+// ---------- ball logic (authority) ----------
+function catchBall(pid, hand) {
+  const pass = ball.state === 'fly' && !ball.dropped && ball.lastThrower && ball.lastThrower !== pid;
+  ball.state = 'held'; ball.holder = pid; ball.hand = hand; ball.v.set(0, 0, 0); ball.stillT = 0; ball.warned = false;
+  if (G.phase !== 'play' && now > G.endT + 2.5) startRound();
+  if (pass && G.phase === 'play') { G.combo++; G.score += 10 * charge(); }
+  fx('catch', ball.p, pid, 0);
+  if (pass && G.combo > 1) popup(`连击 x${G.combo}`, ball.p.clone().add(new THREE.Vector3(0, 0.25, 0)), '#' + CHARGE_COL[charge()].toString(16).padStart(6, '0'));
+}
+function aimAssist(from, v, pid) {
+  const partnerId = Object.keys(players).find(k => k !== pid && (k !== 'BOT' || botOn()) && (k !== 'B' || guestOn()));
+  const pt = partnerId && players[partnerId];
+  if (!pt || CFG.assist <= 0) return v;
+  const tgt = pt.head.clone().add(new THREE.Vector3(0, -0.35, 0));
+  const d = tgt.clone().sub(from), dh = Math.hypot(d.x, d.z), vh = Math.hypot(v.x, v.z);
+  if (vh < 1 || dh < 0.5) return v;
+  const ang = Math.acos(THREE.MathUtils.clamp((d.x * v.x + d.z * v.z) / (dh * vh), -1, 1));
+  if (ang > 0.45) return v; // not aimed at partner, leave it (maybe aiming at a target)
+  const T = THREE.MathUtils.clamp(dh / vh, 0.35, 1.6);
+  const ideal = new THREE.Vector3(d.x / T, (d.y - 0.5 * CFG.g * T * T) / T, d.z / T);
+  return v.clone().lerp(ideal, CFG.assist);
+}
+function throwBall(pid, hand, pos, vel) {
+  if (ball.holder !== pid) return;
+  ball.p.copy(pos);
+  let v = vel.clone();
+  if (v.length() < 0.8) { // gentle release = park it in the air
+    ball.state = 'hover'; ball.holder = null; ball.lastThrower = pid; ball.v.set(0, 0, 0); ball.dropped = false;
+    return;
+  }
+  v = aimAssist(pos, v, pid);
+  if (v.length() > CFG.maxSpeed) v.setLength(CFG.maxSpeed);
+  ball.v.copy(v); ball.state = 'fly'; ball.holder = null; ball.lastThrower = pid; ball.dropped = false; ball.stillT = 0;
+  fx('throw', pos);
+}
+function loseCombo(reason) {
+  if (G.phase === 'play' && G.combo > 0) say(`${reason}，连击清零`, 2);
+  G.combo = 0;
+}
+function stepBall(dt) {
+  if (ball.state === 'held') {
+    const pl = players[ball.holder];
+    if (pl) ball.p.copy(pl.hands[ball.hand].p);
+  }
+  if (ball.state === 'held' || ball.state === 'hover') {
+    ball.stillT += dt;
+    if (G.phase === 'play' && ball.stillT > CFG.holdMax && !ball.warned) { ball.warned = true; loseCombo('拿太久了'); }
+  }
+  if (ball.state === 'fly') {
+    const p0 = ball.p.clone();
+    ball.v.y += CFG.g * dt; ball.v.multiplyScalar(1 - 0.05 * dt);
+    ball.p.addScaledVector(ball.v, dt);
+    if (G.phase === 'play') checkTargets(p0, ball.p);
+    if (ball.p.y < CFG.ballR) {
+      ball.p.y = CFG.ballR;
+      if (!ball.dropped) { ball.dropped = true; fx('drop', ball.p); loseCombo('球掉了'); }
+      ball.v.y = Math.abs(ball.v.y) * 0.4; ball.v.x *= 0.6; ball.v.z *= 0.6;
+      if (ball.v.length() < 0.5) { ball.state = 'rest'; ball.restT = 0; }
+    }
+    if (Math.hypot(ball.p.x, ball.p.z) > 9 || ball.p.y > 8) { ball.state = 'rest'; ball.restT = 0; ball.p.set(0, CFG.ballR, 0); loseCombo('球飞远了'); }
+  }
+  if (ball.state === 'rest') { // lie on floor, then float back up to grab height
+    ball.restT += dt;
+    if (ball.restT > 0.8) { ball.p.y += dt * 0.9; if (ball.p.y >= 1.1) { ball.p.y = 1.1; ball.state = 'hover'; ball.stillT = 0; ball.warned = false; } }
+  }
+  // catching
+  if (ball.state !== 'held' && !(ball.state === 'rest' && ball.restT < 0.8)) {
+    for (const pl of Object.values(players)) {
+      if (pl.id === 'BOT' && !botOn()) continue;
+      if (pl.id === 'B' && !guestOn()) continue;
+      for (let i = 0; i < pl.hands.length; i++) {
+        const h = pl.hands[i];
+        const r = pl.kind === 'bot' ? CFG.botCatchR : pl.kind === 'desk' ? CFG.deskCatchR : CFG.catchR;
+        if ((h.grip || h.auto) && h.p.distanceTo(ball.p) < r && !(ball.state === 'fly' && ball.lastThrower === pl.id && now - ball.throwT < 0.4)) {
+          if (pl.kind === 'desk' && pl.noCatchUntil > now) continue;
+          catchBall(pl.id, i); return;
+        }
+      }
+    }
+  }
+}
+
+// ---------- round flow ----------
+function startRound() {
+  for (const t of [...targets.values()]) removeTarget(t);
+  Object.assign(G, { phase: 'play', timeLeft: CFG.roundTime, score: 0, combo: 0, nextSpawn: now + 1 });
+  fx('start', ball.p); say('开始！互相传球来充能', 2.5);
+}
+function endRound() {
+  G.phase = 'end'; G.endT = now; G.best = Math.max(G.best, G.score);
+  for (const t of [...targets.values()]) removeTarget(t);
+  fx('end', ball.p); say(`时间到！得分 ${G.score}。抓球再来一局`, 6);
+  if (ball.state !== 'held') { ball.state = 'hover'; ball.p.set(0, 1.2, 0); ball.v.set(0, 0, 0); }
+}
+function stepRound(dt) {
+  if (G.phase !== 'play') return;
+  G.timeLeft -= dt;
+  if (G.timeLeft <= 0) return endRound();
+  if (now > G.nextSpawn && targets.size < CFG.maxTargets) { spawnTarget(); G.nextSpawn = now + 1.5 + Math.random() * 2; }
+  for (const t of [...targets.values()]) {
+    if (t.type === 'balloon') t.p.y = t.base.y + Math.sin(now * 1.3 + t.id) * 0.12;
+    if (now - t.born > 30) removeTarget(t);
+  }
+}
+
+// ---------- AI partner ----------
+const bot = { home: new THREE.Vector3(0, 0, -1.5), pos: new THREE.Vector3(0, 0, -1.5), throwAt: 0 };
+function stepBot(dt) {
+  const B = players.BOT; if (!B) return;
+  avatars.BOT.visible = botOn();
+  if (!botOn()) return;
+  const A = players.A;
+  const ax = A.head.x, az = A.head.z, al = Math.hypot(ax, az);
+  const dir = al > 0.3 ? new THREE.Vector3(ax / al, 0, az / al) : new THREE.Vector3(0, 0, 1);
+  bot.home.set(ax - dir.x * 3, 0, az - dir.z * 3);
+  let goal = bot.home.clone();
+  if (ball.state === 'fly' && ball.lastThrower !== 'BOT') { // move to intercept around chest height
+    const v = ball.v, p = ball.p;
+    const a = 0.5 * CFG.g, b = v.y, c = p.y - 1.2, disc = b * b - 4 * a * c;
+    if (disc > 0) { const T = (-b - Math.sqrt(disc)) / (2 * a); if (T > 0) { const land = new THREE.Vector3(p.x + v.x * T, 0, p.z + v.z * T); if (land.distanceTo(bot.home) < 1.6) goal = land; } }
+  } else if ((ball.state === 'hover' || ball.state === 'rest') && G.phase === 'play') {
+    const bp = new THREE.Vector3(ball.p.x, 0, ball.p.z);
+    if (bp.distanceTo(bot.pos) < bp.distanceTo(new THREE.Vector3(ax, 0, az))) goal = bp;
+  }
+  const step = goal.sub(bot.pos); const sp = 2.2 * dt;
+  if (step.length() > sp) step.setLength(sp);
+  bot.pos.add(step);
+  B.head.set(bot.pos.x, 1.6, bot.pos.z);
+  B.fwd.set(ax - bot.pos.x, 0, az - bot.pos.z).normalize();
+  const side = new THREE.Vector3(-B.fwd.z, 0, B.fwd.x);
+  B.hands.forEach((h, i) => { h.p.copy(B.head).addScaledVector(B.fwd, 0.35).addScaledVector(side, i ? 0.22 : -0.22); h.p.y = 1.15; h.auto = true; });
+  // holding → throw after a beat
+  if (ball.holder === 'BOT') {
+    if (!bot.throwAt) bot.throwAt = now + 0.7 + Math.random() * 0.6;
+    if (now > bot.throwAt) { bot.throwAt = 0; botThrow(B); }
+  }
+}
+function botThrow(B) {
+  const from = B.hands[ball.hand].p.clone();
+  let aim = null, T = 1.0;
+  const list = [...targets.values()];
+  const dual = list.find(t => t.type === 'dual' && t.hitBy.A && now - t.hitBy.A < 6);
+  const crystal = list.find(t => t.type === 'crystal' && t.level <= charge());
+  if (dual) aim = dual.p;
+  else if (crystal && G.combo >= 2 && Math.random() < 0.35) aim = crystal.p;
+  if (aim) T = THREE.MathUtils.clamp(from.distanceTo(aim) / 5, 0.4, 0.9);
+  else { const A = players.A; aim = A.head.clone().add(new THREE.Vector3(0, -0.3, 0)); T = THREE.MathUtils.clamp(from.distanceTo(aim) / 3.5, 0.75, 1.25); }
+  const d = aim.clone().sub(from);
+  const v = new THREE.Vector3(d.x / T, (d.y - 0.5 * CFG.g * T * T) / T, d.z / T);
+  ball.v.copy(v); ball.p.copy(from); ball.state = 'fly'; ball.holder = null; ball.lastThrower = 'BOT'; ball.dropped = false; ball.throwT = now;
+  fx('throw', from);
+}
+
+// ---------- local input ----------
+const me = { hist: [[], []], prevGrip: [false, false], prevA: false, prevB: false };
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+let yaw = 0, pitch = 0, mouseDown = false, mouseT = 0;
+renderer.domElement.addEventListener('click', () => { if (view === 'desk' && document.pointerLockElement !== renderer.domElement) renderer.domElement.requestPointerLock?.(); });
+addEventListener('mousemove', e => { if (document.pointerLockElement === renderer.domElement) { yaw -= e.movementX * 0.0025; pitch = THREE.MathUtils.clamp(pitch - e.movementY * 0.0025, -1.4, 1.4); } });
+addEventListener('mousedown', e => { if (view === 'desk' && e.button === 0 && document.pointerLockElement === renderer.domElement) { mouseDown = true; mouseT = now; } });
+addEventListener('mouseup', e => { if (view === 'desk' && e.button === 0 && mouseDown) { mouseDown = false; deskThrow(); } });
+
+function deskThrow() {
+  const pl = players[myId];
+  if (ball.holder !== myId) return;
+  const dir = new THREE.Vector3(0, 0, -1).applyEuler(new THREE.Euler(pitch, yaw, 0, 'YXZ'));
+  const power = Math.min(1, (now - mouseT) / 0.8);
+  const v = dir.multiplyScalar(3 + power * 6).add(new THREE.Vector3(0, 1.6, 0));
+  pl.noCatchUntil = now + 0.5;
+  localThrow(0, pl.hands[0].p.clone(), v);
+}
+function localThrow(hand, pos, vel) {
+  if (isAuth()) { throwBall(myId, hand, pos, vel); ball.throwT = now; }
+  else { send({ t: 'th', i: hand, p: pos.toArray(), v: vel.toArray() }); predictThrow(pos, vel); }
+}
+function haptic(v, ms) {
+  const s = renderer.xr.getSession(); if (!s) return;
+  for (const src of s.inputSources) src.gamepad?.hapticActuators?.[0]?.pulse?.(v, ms);
+}
+
+const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), worldInvQ = new THREE.Quaternion();
+const grips = [renderer.xr.getControllerGrip(0), renderer.xr.getControllerGrip(1)];
+grips.forEach((g, i) => { scene.add(g); g.addEventListener('connected', e => g.userData.src = e.data); g.addEventListener('disconnected', () => g.userData.src = null); });
+
+function toGame(v) { return world.worldToLocal(v.clone()); }
+function readLocalInput(dt) {
+  const pl = players[myId];
+  if (view === 'xr') {
+    const cam = renderer.xr.getCamera();
+    cam.getWorldPosition(tmpV); pl.head.copy(toGame(tmpV));
+    cam.getWorldDirection(tmpV); tmpV.y = 0; tmpV.normalize();
+    pl.fwd.copy(tmpV).applyQuaternion(worldInvQ.copy(world.quaternion).invert());
+    let pressA = false, pressB = false;
+    grips.forEach((g, i) => {
+      const src = g.userData.src, gp = src && src.gamepad;
+      const hi = src && src.handedness === 'left' ? 0 : 1;
+      const h = pl.hands[hi];
+      myGloves[i].visible = !!src;
+      if (!src) return;
+      g.getWorldPosition(tmpV); h.p.copy(toGame(tmpV));
+      g.getWorldQuaternion(tmpQ); h.q.copy(worldInvQ.copy(world.quaternion).invert().multiply(tmpQ));
+      myGloves[i].position.copy(g.getWorldPosition(new THREE.Vector3())); myGloves[i].quaternion.copy(tmpQ);
+      const grip = !!gp && ((gp.buttons[1]?.value || 0) > 0.5 || (gp.buttons[0]?.value || 0) > 0.5);
+      h.grip = grip;
+      if (myGloves[i].userData.ring) myGloves[i].userData.ring.material.opacity = grip ? 1 : 0.4;
+      const hist = me.hist[hi]; hist.push({ t: now, p: h.p.clone() }); while (hist.length > 8) hist.shift();
+      if (me.prevGrip[hi] && !grip && ball.holder === myId && ball.hand === hi) {
+        const old = hist.find(x => now - x.t < 0.1) || hist[0];
+        const v = h.p.clone().sub(old.p).divideScalar(Math.max(0.011, now - old.t)).multiplyScalar(CFG.throwBoost);
+        localThrow(hi, h.p.clone(), v);
+      }
+      me.prevGrip[hi] = grip;
+      if (gp?.buttons[4]?.pressed) pressA = { g, hi };
+      if (gp?.buttons[5]?.pressed) pressB = true;
+    });
+    if (pressA && !me.prevA) calibrateAt(pressA.g);
+    if (pressB && !me.prevB) recentre();
+    me.prevA = !!pressA; me.prevB = pressB;
+  } else {
+    const speed = 2.2 * dt;
+    const f = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw)), r = new THREE.Vector3(-f.z, 0, f.x);
+    if (keys.KeyW) camera.position.addScaledVector(f, speed);
+    if (keys.KeyS) camera.position.addScaledVector(f, -speed);
+    if (keys.KeyD) camera.position.addScaledVector(r, speed);
+    if (keys.KeyA) camera.position.addScaledVector(r, -speed);
+    camera.rotation.set(pitch, yaw, 0, 'YXZ');
+    pl.head.copy(camera.position); pl.fwd.copy(f);
+    const look = new THREE.Vector3(0, 0, -1).applyEuler(camera.rotation);
+    pl.hands[0].p.copy(camera.position).addScaledVector(look, 0.8).add(new THREE.Vector3(0, -0.35, 0)).addScaledVector(r, 0.3);
+    pl.hands[1].p.copy(pl.hands[0].p);
+    pl.hands[0].auto = true; pl.hands[0].grip = mouseDown;
+  }
+}
+// XR calibration: put a controller on the shared floor mark, pointing at the room's "front", press A / X
+function calibrateAt(g) {
+  g.getWorldPosition(tmpV); const p = tmpV.clone();
+  const f = new THREE.Vector3(0, 0, -1).applyQuaternion(g.getWorldQuaternion(tmpQ)); f.y = 0; f.normalize();
+  world.position.set(p.x, 0, p.z); world.rotation.set(0, Math.atan2(-f.x, -f.z), 0); world.updateMatrixWorld(true);
+  say('已校准：这里是场地中心', 2.5); haptic(1, 120);
+}
+function recentre() { // put centre 1.5 m in front of you (solo / quick reset)
+  const cam = renderer.xr.getCamera(); cam.getWorldPosition(tmpV); const h = tmpV.clone();
+  cam.getWorldDirection(tmpV); tmpV.y = 0; tmpV.normalize();
+  world.position.set(h.x + tmpV.x * 1.5, 0, h.z + tmpV.z * 1.5); world.rotation.set(0, Math.atan2(-tmpV.x, -tmpV.z), 0); world.updateMatrixWorld(true);
+  say('场地中心已放到你前方', 2);
+}
+
+// ---------- networking (PeerJS: WebRTC peer-to-peer, free public signalling) ----------
+const PREFIX = 'scouthouse-cb-';
+const qs = new URLSearchParams(location.search);
+const PEER_OPTS = qs.get('peerhost') ? { host: qs.get('peerhost'), port: +qs.get('peerport') || 9000, path: '/', secure: false } : {};
+function send(m) { if (conn && conn.open) conn.send(m); }
+function hostRoom() {
+  const code = Array.from({ length: 4 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.random() * 32 | 0]).join('');
+  setStatus('正在创建房间…');
+  peer = new Peer(PREFIX + code, PEER_OPTS);
+  peer.on('open', () => { $('code').textContent = code; $('codeBox').style.display = 'block'; setStatus('房间已创建，等待队友（也可以直接开始）'); });
+  peer.on('connection', c => {
+    if (conn && conn.open) { c.on('open', () => { c.send({ t: 'full' }); setTimeout(() => c.close(), 500); }); return; }
+    conn = c; mkPlayer('B', 'xr');
+    c.on('open', () => { setStatus('队友已加入！'); say('队友已加入！', 3); });
+    c.on('data', onHostData);
+    c.on('close', () => { say('队友离开了，AI 陪练回来了', 3); setStatus('队友已断开'); if (ball.holder === 'B') { ball.state = 'hover'; ball.holder = null; } conn = null; });
+  });
+  peer.on('error', e => setStatus('联机出错：' + e.type));
+}
+function joinRoom(code) {
+  setStatus('正在连接…');
+  peer = new Peer(PEER_OPTS);
+  peer.on('open', () => {
+    conn = peer.connect(PREFIX + code.toUpperCase(), { reliable: true });
+    conn.on('open', () => { setStatus('已连接！选择怎么玩'); showStep2(); });
+    conn.on('data', onGuestData);
+    conn.on('close', () => { setStatus('和主机断开了'); say('和主机断开了', 5); });
+  });
+  peer.on('error', e => setStatus(e.type === 'peer-unavailable' ? '找不到这个房间码' : '联机出错：' + e.type));
+}
+function onHostData(m) {
+  const B = players.B; if (!B) return;
+  if (m.t === 'p') {
+    B.kind = m.k; B.head.fromArray(m.h); B.fwd.fromArray(m.f); B.seen = now;
+    m.hs.forEach((x, i) => { const h = B.hands[i]; h.p.fromArray(x); h.grip = !!m.g[i]; h.auto = m.k === 'desk'; if (m.q) h.q.fromArray(m.q[i]); });
+    B.noCatchUntil = m.nc ? now + m.nc : 0;
+  }
+  if (m.t === 'th') { ball.throwT = now; throwBall('B', m.i, new THREE.Vector3().fromArray(m.p), new THREE.Vector3().fromArray(m.v)); }
+}
+// guest: mirrors host state
+const net = { p: new THREE.Vector3(0, 1.2, 0), v: new THREE.Vector3(), t: 0 };
+function predictThrow(p, v) { ball.state = 'fly'; ball.holder = null; ball.p.copy(p); ball.v.copy(v); net.p.copy(p); net.v.copy(v); net.t = now + 0.25; }
+function onGuestData(m) {
+  if (m.t === 's') {
+    const [x, y, z, vx, vy, vz, st, holder, hand] = m.b;
+    if (now > net.t) {
+      net.p.set(x, y, z); net.v.set(vx, vy, vz);
+      ball.state = st; ball.holder = holder; ball.hand = hand;
+      if (st !== 'fly') ball.p.set(x, y, z);
+    }
+    Object.assign(G, { phase: m.ph, timeLeft: m.tl, score: m.sc, combo: m.cb, best: m.be });
+    for (const [id, pose] of Object.entries(m.pl)) {
+      const pl = players[id] || mkPlayer(id, 'xr');
+      pl.head.fromArray(pose[0]); pl.fwd.fromArray(pose[1]); pl.hands[0].p.fromArray(pose[2]); pl.hands[1].p.fromArray(pose[3]); pl.present = true;
+      pl.hands[0].q.fromArray(pose[4]); pl.hands[1].q.fromArray(pose[5]);
+    }
+    players.BOT && (players.BOT.present = !!m.pl.BOT);
+    const seen = new Set();
+    for (const [id, type, level, px, py, pz, yaw, hitA] of m.tg) {
+      seen.add(id);
+      let t = targets.get(id);
+      if (!t) { t = { id, type, level, p: new THREE.Vector3(px, py, pz), yaw, hitBy: {} }; t.mesh = mkTargetMesh(t); targets.set(id, t); }
+      t.p.set(px, py, pz); t.hitBy.A = hitA;
+    }
+    for (const t of [...targets.values()]) if (!seen.has(t.id)) removeTarget(t);
+  }
+  if (m.t === 'fx') doFx(m.k, m.p, m.k === 'catch' ? m.x : m.x, m.c);
+  if (m.t === 'msg') { G.msg = m.m; G.msgT = m.d; }
+  if (m.t === 'full') setStatus('房间已满');
+}
+let netAcc = 0;
+function netTick(dt) {
+  netAcc += dt; if (netAcc < 0.05) return; netAcc = 0;
+  if (mode === 'host' && guestOn()) {
+    const pose = pl => [pl.head.toArray(), pl.fwd.toArray(), pl.hands[0].p.toArray(), pl.hands[1].p.toArray(), pl.hands[0].q.toArray(), pl.hands[1].q.toArray()];
+    const r = a => a.map(v => typeof v === 'number' ? Math.round(v * 1000) / 1000 : v);
+    send({
+      t: 's', b: r([...ball.p.toArray(), ...ball.v.toArray()]).concat([ball.state, ball.holder, ball.hand]),
+      ph: G.phase, tl: G.timeLeft, sc: G.score, cb: G.combo, be: G.best,
+      pl: { A: pose(players.A) },
+      tg: [...targets.values()].map(t => [t.id, t.type, t.level, ...r(t.p.toArray()), t.yaw, !!t.hitBy.A]),
+    });
+  }
+  if (mode === 'guest') {
+    const B = players.B;
+    send({ t: 'p', k: view, h: B.head.toArray(), f: B.fwd.toArray(), hs: B.hands.map(h => h.p.toArray()), q: B.hands.map(h => h.q.toArray()), g: B.hands.map(h => h.grip), nc: B.noCatchUntil > now ? B.noCatchUntil - now : 0 });
+  }
+}
+function stepGuestBall(dt) {
+  if (ball.state === 'held') {
+    if (ball.holder === myId) ball.p.copy(players[myId].hands[ball.hand].p);
+    else if (players[ball.holder]) ball.p.copy(players[ball.holder].hands[ball.hand].p);
+  } else if (ball.state === 'fly') {
+    ball.v.y += CFG.g * dt; ball.p.addScaledVector(ball.v, dt);
+    net.p.addScaledVector(net.v, dt); net.v.y += CFG.g * dt;
+    ball.p.lerp(net.p, 0.2); ball.v.lerp(net.v, 0.2);
+    if (ball.p.y < CFG.ballR) ball.p.y = CFG.ballR;
+  } else ball.p.lerp(net.p, 0.3);
+}
+
+// ---------- render loop ----------
+let now = 0;
+const clock = new THREE.Clock();
+function frame() {
+  const dt = Math.min(0.05, clock.getDelta()); now += dt;
+  if (!mode || !view) { renderer.render(scene, camera); return; }
+  world.updateMatrixWorld(true);
+  readLocalInput(dt);
+  if (isAuth()) { stepBot(dt); stepBall(dt); stepRound(dt); }
+  else { stepGuestBall(dt); if (G.phase === 'play') G.timeLeft -= dt; }
+  netTick(dt);
+  if (G.msgT > 0) { G.msgT -= dt; if (G.msgT <= 0) G.msg = G.phase === 'play' ? '' : G.phase === 'end' ? `得分 ${G.score}。抓球再来一局` : '抓住能量球开始'; }
+  updateVisuals(dt);
+  drawHud();
+  renderer.render(scene, camera);
+}
+renderer.setAnimationLoop(frame);
+
+function updateVisuals(dt) {
+  // ball look: size + colour by charge, flicker when held too long
+  const c = charge(), col = CHARGE_COL[c];
+  const s = 1 + c * 0.18;
+  ballObj.position.copy(ball.p);
+  if (ball.state === 'hover') ballObj.position.y += Math.sin(now * 2.5) * 0.03;
+  ballObj.scale.setScalar(s);
+  coreMat.emissive.setHex(col); glowMat.color.setHex(col); ballLight.color.setHex(col);
+  let bright = 0.8 + c * 0.35;
+  if ((ball.state === 'held' || ball.state === 'hover') && ball.stillT > CFG.holdWarn && G.phase === 'play' && !ball.warned) bright *= 0.4 + 0.6 * Math.abs(Math.sin(now * 14));
+  coreMat.emissiveIntensity = bright; glowMat.opacity = 0.15 + c * 0.06 + Math.sin(now * 6) * 0.04; ballLight.intensity = bright * 0.8;
+  glow.scale.setScalar(1 + Math.sin(now * 5) * 0.08);
+  // trail
+  if (ball.state === 'fly') { const m = trail[trailI++ % trail.length]; m.position.copy(ball.p); m.material.opacity = 0.5; m.material.color.setHex(col); m.scale.setScalar(s); }
+  trail.forEach(m => m.material.opacity = Math.max(0, m.material.opacity - dt * 1.8));
+  // avatars
+  for (const id of ['A', 'B', 'BOT']) {
+    const pl = players[id], av = avatars[id];
+    const show = pl && id !== myId && (id === 'BOT' ? (isAuth() ? botOn() : pl.present) : isAuth() ? guestOn() : pl.present);
+    av.visible = !!show;
+    if (show) poseAvatar(av, pl);
+  }
+  // targets
+  for (const t of targets.values()) {
+    t.mesh.position.copy(t.p);
+    if (t.mesh.userData.spin && t.type !== 'dual') t.mesh.userData.spin.rotation.y += dt * 1.2;
+    if (t.type === 'dual') { t.mesh.rotation.y += dt * 0.8; const hs = t.mesh.userData.halves; hs[0].material.emissiveIntensity = t.hitBy.A ? 2 : 0.4; }
+    if (t.type === 'ring') t.mesh.userData.ringMesh.rotation.z += dt * 0.6;
+    if (isAuth() && now - t.born > 26) t.mesh.visible = Math.sin(now * 20) > 0;
+  }
+  // fx
+  for (let i = shards.length - 1; i >= 0; i--) {
+    const s = shards[i]; s.t += dt; s.v.y += CFG.g * dt; s.m.position.addScaledVector(s.v, dt); s.m.rotation.x += dt * 8; s.m.material.opacity = 1 - s.t / 0.9;
+    if (s.t > 0.9) { world.remove(s.m); shards.splice(i, 1); }
+  }
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i]; p.t += dt; p.s.position.y += dt * 0.35; p.s.material.opacity = 1 - p.t / 1.4;
+    if (p.t > 1.4) { world.remove(p.s); popups.splice(i, 1); }
+  }
+}
+
+// ---------- menu ----------
+function initAudio() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {} }
+function showStep2() { $('step1').style.display = 'none'; $('step2').style.display = 'block'; }
+function startMode(m) {
+  mode = m; initAudio();
+  myId = m === 'guest' ? 'B' : 'A';
+  mkPlayer(myId, 'xr');
+  if (m !== 'guest') mkPlayer('BOT', 'bot');
+  if (m === 'host') hostRoom();
+  if (m === 'guest') { /* joining handled before */ }
+  if (m !== 'host') showStep2();
+}
+$('bSolo').onclick = () => startMode('solo');
+$('bHost').onclick = () => { startMode('host'); showStep2(); };
+$('bJoin').onclick = () => {
+  const code = $('inCode').value.trim();
+  if (code.length !== 4) return setStatus('请输入 4 位房间码');
+  initAudio(); mode = 'guest'; myId = 'B'; mkPlayer('B', 'xr'); joinRoom(code);
+};
+
+async function checkAR() {
+  const ok = navigator.xr && await navigator.xr.isSessionSupported('immersive-ar').catch(() => false);
+  if (!ok) { $('bAR').disabled = true; $('bAR').textContent = '进入 AR（这个浏览器不支持，请用 Quest 浏览器）'; }
+}
+checkAR();
+$('bAR').onclick = async () => {
+  initAudio();
+  try {
+    const session = await navigator.xr.requestSession('immersive-ar', { requiredFeatures: ['local-floor'], optionalFeatures: ['bounded-floor', 'hand-tracking'] });
+    await renderer.xr.setSession(session);
+    view = 'xr'; players[myId].kind = 'xr';
+    deskEnv.visible = false; scene.background = null; renderer.setClearColor(0x000000, 0);
+    $('menu').style.display = 'none';
+    session.addEventListener('end', () => { view = null; $('menu').style.display = 'flex'; });
+    myGloves.forEach(g => g.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.color?.setHex(COL[myId]); o.material.emissive?.setHex(COL[myId]); } }));
+    // first frame: drop the play-area centre 1.5 m in front of the player
+    let placed = false;
+    const once = () => { if (!placed && renderer.xr.isPresenting) { placed = true; recentre(); say(mode === 'solo' ? '抓住能量球开始（握把或扳机）' : '把手柄放在地上的标记点，朝前按 A/X 校准', 5); } else if (!placed) setTimeout(once, 200); };
+    setTimeout(once, 600);
+  } catch (e) { setStatus('无法进入 AR：' + e.message); }
+};
+$('bDesk').onclick = () => {
+  initAudio();
+  view = 'desk'; players[myId].kind = 'desk';
+  $('menu').style.display = 'none'; ['hud', 'help', 'cross'].forEach(id => $(id).style.display = 'block');
+  scene.background = new THREE.Color(0x0d1b2a);
+  if (myId === 'B') { camera.position.set(0, 1.6, -1.5); yaw = Math.PI; } else { camera.position.set(0, 1.6, 1.5); yaw = 0; }
+  hudMesh.visible = false;
+};
+// debug hook for automated tests
+window.__game = { G, ball, players, targets, startMode, localThrow, THREE, get myId() { return myId; }, get mode() { return mode; } };

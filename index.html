@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>充能传球 · AR 双人合作原型</title>
+<style>
+:root{--bg:#0d1b2a;--ink:#eaf6ff;--a:#3ee8ff;--b:#ff5fa8;--c:#ffc94a}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;overflow:hidden}
+#menu{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;z-index:5;background:radial-gradient(circle at 50% 35%,#1d3d5c,#0d1b2a 70%)}
+.card{max-width:520px;width:100%}
+h1{font-size:40px;line-height:1.1;margin:0 0 6px}
+h1 span{color:var(--a)}
+p{margin:6px 0 14px;opacity:.85}
+.row{display:flex;gap:10px;flex-wrap:wrap;margin:10px 0}
+button,input{font:inherit;font-size:17px;border-radius:12px;border:0;padding:12px 16px;min-height:48px}
+button{background:var(--a);color:#062030;font-weight:700;cursor:pointer;flex:1 1 200px}
+button.alt{background:#24425f;color:var(--ink)}
+button.pink{background:var(--b);color:#2a0716}
+button:disabled{opacity:.4;cursor:default}
+input{background:#08131e;color:var(--ink);border:2px solid #24425f;width:120px;text-transform:uppercase;letter-spacing:3px;text-align:center}
+#status{min-height:24px;color:var(--c)}
+#step2{display:none}
+#code{font-size:34px;letter-spacing:6px;color:var(--b);font-weight:800}
+#hud{position:fixed;left:12px;top:10px;z-index:3;font-weight:700;text-shadow:0 1px 3px #000;display:none;white-space:pre-line}
+#help{position:fixed;left:12px;bottom:10px;z-index:3;font-size:14px;opacity:.8;display:none;text-shadow:0 1px 3px #000}
+#cross{position:fixed;left:50%;top:50%;width:10px;height:10px;margin:-5px;border:2px solid #fff8;border-radius:50%;z-index:3;display:none}
+small{opacity:.7}
+</style>
+<script type="importmap">{"imports":{"three":"./lib/three.module.js"}}</script>
+</head>
+<body>
+<div id="menu"><div class="card">
+  <h1>充能<span>传球</span></h1>
+  <p>两人互相抛接能量球，每接一次球就更亮更强。用充满能量的球击碎水晶、打爆气球、穿过光环。3 分钟一局，合作拿高分。</p>
+  <div id="step1">
+    <div class="row"><button id="bSolo">单人 + AI 陪练</button></div>
+    <div class="row"><button id="bHost" class="pink">创建双人房间</button></div>
+    <div class="row"><input id="inCode" maxlength="4" placeholder="房间码"><button id="bJoin" class="alt">加入房间</button></div>
+    <small>一台头显也能玩：选“单人 + AI 陪练”，或者头显创建房间，另一个人用电脑浏览器加入。</small>
+  </div>
+  <div id="step2">
+    <div id="codeBox" style="display:none">房间码 <span id="code"></span><br><small>另一位玩家打开同一个网址，输入这个房间码加入。没人加入时 AI 陪练会先陪你玩。</small></div>
+    <div class="row"><button id="bAR">进入 AR（头显）</button></div>
+    <div class="row"><button id="bDesk" class="alt">在电脑上玩（键盘鼠标）</button></div>
+  </div>
+  <div id="status"></div>
+</div></div>
+<div id="hud"></div>
+<div id="cross"></div>
+<div id="help">点击画面锁定鼠标 · 移动鼠标看 · WASD 走动 · 球靠近会自动接住 · 按住左键蓄力，松开扔出 · Esc 释放鼠标</div>
+<script src="./lib/peerjs.min.js"></script>
+<script type="module" src="./game.js"></script>
+</body>
+</html>

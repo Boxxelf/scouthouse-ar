@@ -1,0 +1,9 @@
+{
+  "_说明": "把 Tripo 导出的 .glb 放进 models 文件夹，然后在下面填文件名。留空 = 用默认几何体。",
+  "ball": "",
+  "crystal": "",
+  "dual": "",
+  "balloon": "",
+  "ring": "",
+  "glove": ""
+}
