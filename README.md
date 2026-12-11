@@ -12,7 +12,8 @@ Live: https://boxxelf.github.io/scouthouse-ar/
 
 ## Headset controls
 - Grip or trigger: catch (hold it as the ball arrives). Swing and release to throw. A gentle release parks the ball in the air.
-- B / Y: move the play-area centre 1.5 m in front of you.
+- Point and pull: if the ball is floating out of reach, point a controller at it (the laser turns gold) and squeeze grip or trigger. Keep holding and it flies into your hand.
+- B / Y: move the play-area centre 1 m in front of you.
 - A / X: 2-player calibration. Both players place a controller on the same floor mark, facing the same direction, and press A/X.
 
 ## Three ways to test

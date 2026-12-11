@@ -389,6 +389,11 @@ function stepBall(dt) {
     ball.restT += dt;
     if (ball.restT > 0.8) { ball.p.y += dt * 0.9; if (ball.p.y >= 1.1) { ball.p.y = 1.1; ball.state = 'hover'; ball.stillT = 0; ball.warned = false; } }
   }
+  if (ball.state === 'pull') { // flying to the hand that pulled it
+    const pl = players[ball.pull.pid], h = pl && pl.hands[ball.pull.hand];
+    if (!h || !h.grip) { ball.state = 'hover'; ball.stillT = 0; }
+    else { const d = h.p.clone().sub(ball.p), L = d.length(); ball.p.addScaledVector(d, Math.min(1, (7 * dt) / Math.max(L, 1e-3))); }
+  }
   // catching
   if (ball.state !== 'held' && !(ball.state === 'rest' && ball.restT < 0.8)) {
     for (const pl of Object.values(players)) {
@@ -509,6 +514,26 @@ function haptic(v, ms) {
 const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), worldInvQ = new THREE.Quaternion();
 const grips = [renderer.xr.getControllerGrip(0), renderer.xr.getControllerGrip(1)];
 grips.forEach((g, i) => { scene.add(g); g.addEventListener('connected', e => g.userData.src = e.data); g.addEventListener('disconnected', () => g.userData.src = null); });
+// pointer rays: point at a floating ball and squeeze to pull it to your hand
+const rays = [renderer.xr.getController(0), renderer.xr.getController(1)];
+rays.forEach(r => {
+  const geo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 0, -5)]);
+  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.15 }));
+  r.add(line); r.userData.line = line; scene.add(r);
+});
+const canPull = () => ball.state === 'hover' || ball.state === 'rest' || ball.state === 'pull';
+function aimingAtBall(r) {
+  const o = r.getWorldPosition(new THREE.Vector3());
+  const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(r.getWorldQuaternion(new THREE.Quaternion()));
+  const to = world.localToWorld(ball.p.clone()).sub(o);
+  return to.length() > 0.35 && dir.angleTo(to) < 0.26; // ~15 degrees
+}
+function requestPull(pid, hand) {
+  if (!isAuth()) return send({ t: 'pl', i: hand });
+  if (!canPull() || ball.holder) return;
+  ball.state = 'pull'; ball.pull = { pid, hand }; ball.v.set(0, 0, 0);
+  fx('throw', ball.p);
+}
 
 function toGame(v) { return world.worldToLocal(v.clone()); }
 function readLocalInput(dt) {
@@ -531,6 +556,10 @@ function readLocalInput(dt) {
       const grip = !!gp && ((gp.buttons[1]?.value || 0) > 0.5 || (gp.buttons[0]?.value || 0) > 0.5);
       h.grip = grip;
       if (myGloves[i].userData.ring) myGloves[i].userData.ring.material.opacity = grip ? 1 : 0.4;
+      const ray = rays[i], aim = canPull() && aimingAtBall(ray);
+      ray.userData.line.material.opacity = aim ? 0.9 : 0.15;
+      ray.userData.line.material.color.setHex(aim ? 0xffd34a : 0xffffff);
+      if (grip && !me.prevGrip[hi] && aim && h.p.distanceTo(ball.p) > CFG.catchR) requestPull(myId, hi);
       const hist = me.hist[hi]; hist.push({ t: now, p: h.p.clone() }); while (hist.length > 8) hist.shift();
       if (me.prevGrip[hi] && !grip && ball.holder === myId && ball.hand === hi) {
         const old = hist.find(x => now - x.t < 0.1) || hist[0];
@@ -566,10 +595,10 @@ function calibrateAt(g) {
   world.position.set(p.x, 0, p.z); world.rotation.set(0, Math.atan2(-f.x, -f.z), 0); world.updateMatrixWorld(true);
   say('Calibrated: this is the play-area centre', 2.5); haptic(1, 120);
 }
-function recentre() { // put centre 1.5 m in front of you (solo / quick reset)
+function recentre() { // put centre 1 m in front of you (solo / quick reset)
   const cam = renderer.xr.getCamera(); cam.getWorldPosition(tmpV); const h = tmpV.clone();
   cam.getWorldDirection(tmpV); tmpV.y = 0; tmpV.normalize();
-  world.position.set(h.x + tmpV.x * 1.5, 0, h.z + tmpV.z * 1.5); world.rotation.set(0, Math.atan2(-tmpV.x, -tmpV.z), 0); world.updateMatrixWorld(true);
+  world.position.set(h.x + tmpV.x * 1.0, 0, h.z + tmpV.z * 1.0); world.rotation.set(0, Math.atan2(-tmpV.x, -tmpV.z), 0); world.updateMatrixWorld(true);
   say('Play area centred in front of you', 2);
 }
 
@@ -610,6 +639,7 @@ function onHostData(m) {
     m.hs.forEach((x, i) => { const h = B.hands[i]; h.p.fromArray(x); h.grip = !!m.g[i]; h.auto = m.k === 'desk'; if (m.q) h.q.fromArray(m.q[i]); });
     B.noCatchUntil = m.nc ? now + m.nc : 0;
   }
+  if (m.t === 'pl') requestPull('B', m.i);
   if (m.t === 'th') { ball.throwT = now; throwBall('B', m.i, new THREE.Vector3().fromArray(m.p), new THREE.Vector3().fromArray(m.v)); }
 }
 // guest: mirrors host state
@@ -767,7 +797,7 @@ $('bAR').onclick = async () => {
     $('menu').style.display = 'none';
     session.addEventListener('end', () => { view = null; $('menu').style.display = 'flex'; });
     myGloves.forEach(g => g.traverse(o => { if (o.material) { o.material = o.material.clone(); o.material.color?.setHex(COL[myId]); o.material.emissive?.setHex(COL[myId]); } }));
-    // first frame: drop the play-area centre 1.5 m in front of the player
+    // first frame: drop the play-area centre 1 m in front of the player
     let placed = false;
     const once = () => { if (!placed && renderer.xr.isPresenting) { placed = true; recentre(); say(mode === 'solo' ? 'Grab the ball to start (grip or trigger)' : 'Put a controller on the floor mark, facing forward, press A/X to calibrate', 5); } else if (!placed) setTimeout(once, 200); };
     setTimeout(once, 600);
@@ -782,4 +812,4 @@ $('bDesk').onclick = () => {
   hudMesh.visible = false;
 };
 // debug hook for automated tests
-window.__game = { G, ball, players, targets, startMode, localThrow, THREE, get myId() { return myId; }, get mode() { return mode; } };
+window.__game = { G, ball, players, targets, startMode, localThrow, requestPull, THREE, get myId() { return myId; }, get mode() { return mode; } };
